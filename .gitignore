@@ -13,6 +13,12 @@ __pycache__/
 reportes/
 respaldos/
 
+# Artefactos de compilacion con PyInstaller
+build/
+dist/
+*.spec
+*.exe
+
 # Entornos virtuales
 venv/
 .venv/
