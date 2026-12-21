@@ -1,0 +1,25 @@
+# Archivos generados por Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Base de datos local (se crea automaticamente al ejecutar)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Reportes y respaldos generados por la aplicacion
+reportes/
+respaldos/
+
+# Entornos virtuales
+venv/
+.venv/
+env/
+
+# Ajustes del editor / SO
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

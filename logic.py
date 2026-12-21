@@ -1,0 +1,408 @@
+"""
+Capa de lógica de negocio: validaciones y reglas del sistema.
+La interfaz nunca toca la base de datos directamente; usa esta capa.
+"""
+import csv
+import datetime
+import shutil
+from pathlib import Path
+
+import database
+
+
+class ValidationError(Exception):
+    """Dato introducido por el usuario no válido."""
+
+
+# ------------------------------------------------------------- VALIDACIONES
+def validar_nombre(nombre):
+    nombre = nombre.strip()
+    if len(nombre) < 2:
+        raise ValidationError("El nombre debe tener al menos 2 caracteres.")
+    if len(nombre) > 80:
+        raise ValidationError("El nombre no puede superar los 80 caracteres.")
+    return nombre
+
+
+def validar_telefono(telefono):
+    """El teléfono es opcional: vacío/None -> None; con texto -> solo dígitos."""
+    telefono = (telefono or "").strip().replace(" ", "").replace("-", "")
+    if not telefono:
+        return None
+    if not telefono.isdigit():
+        raise ValidationError("El teléfono solo debe contener dígitos.")
+    if not (8 <= len(telefono) <= 15):
+        raise ValidationError("El teléfono debe tener entre 8 y 15 dígitos.")
+    return telefono
+
+
+def validar_direccion(direccion):
+    direccion = direccion.strip()
+    if not direccion:
+        raise ValidationError("La dirección no puede estar vacía.")
+    if len(direccion) > 120:
+        raise ValidationError("La dirección no puede superar los 120 caracteres.")
+    return direccion
+
+
+def validar_monto(texto):
+    try:
+        monto = float(str(texto).replace(",", ".").strip())
+    except ValueError:
+        raise ValidationError("El monto debe ser un número válido.")
+    if monto <= 0:
+        raise ValidationError("El monto debe ser mayor que cero.")
+    if monto > 1_000_000_000:
+        raise ValidationError("El monto es demasiado grande.")
+    return round(monto, 2)
+
+
+def validar_fecha(texto):
+    texto = texto.strip()
+    try:
+        datetime.datetime.strptime(texto, "%Y-%m-%d")
+    except ValueError:
+        raise ValidationError("La fecha debe tener el formato AAAA-MM-DD (ej. 2026-12-20).")
+    return texto
+
+
+def validar_concepto(concepto):
+    concepto = concepto.strip()
+    if not concepto:
+        raise ValidationError("El concepto no puede estar vacío.")
+    if len(concepto) > 100:
+        raise ValidationError("El concepto no puede superar los 100 caracteres.")
+    return concepto
+
+
+ESTADOS_VALIDOS = ("pagado", "pendiente")
+
+
+def validar_estado(estado):
+    if estado not in ESTADOS_VALIDOS:
+        raise ValidationError("El estado del pago debe ser 'Pagado' o 'Pendiente'.")
+    return estado
+
+
+def estado_real(pago):
+    """Estado visible del pago: un pendiente con fecha pasada es 'vencido'."""
+    if pago["estado"] == "pendiente" and pago["fecha"] < fecha_hoy():
+        return "vencido"
+    return pago["estado"]
+
+
+def fecha_hoy():
+    return datetime.date.today().strftime("%Y-%m-%d")
+
+
+# -------------------------------------------------------------- CLIENTES
+def _sin_duplicados(nombre, telefono, id_actual=None):
+    """Comprueba que el nombre y teléfono no pertenezcan a otro cliente.
+    El teléfono es opcional: si es None solo se valida el nombre."""
+    nombre_low = nombre.lower()
+    for fila in database.todos_nombres_y_telefonos():
+        if fila["id"] == id_actual:
+            continue
+        if fila["nombre"].lower() == nombre_low:
+            raise ValidationError("Ya existe un cliente con ese nombre.")
+        if telefono and fila["telefono"] == telefono:
+            raise ValidationError("Ya existe un cliente con ese teléfono.")
+
+
+def registrar_cliente(nombre, telefono, direccion):
+    nombre = validar_nombre(nombre)
+    telefono = validar_telefono(telefono)
+    direccion = validar_direccion(direccion)
+    _sin_duplicados(nombre, telefono)
+    database.crear_cliente(nombre, telefono, direccion)
+
+
+def actualizar_cliente(id_cliente, nombre, telefono, direccion):
+    nombre = validar_nombre(nombre)
+    telefono = validar_telefono(telefono)
+    direccion = validar_direccion(direccion)
+    _sin_duplicados(nombre, telefono, id_actual=id_cliente)
+    database.actualizar_cliente(id_cliente, nombre, telefono, direccion)
+
+
+def eliminar_cliente(id_cliente):
+    tiene_pagos = bool(database.listar_pagos(id_cliente))
+    database.eliminar_cliente(id_cliente)  # elimina sus pagos en cascada
+    return tiene_pagos
+
+
+def buscar_clientes(query):
+    query = query.strip()
+    if not query:
+        return database.listar_clientes()
+    return database.buscar_clientes(query)
+
+
+# ------------------------------------------------------------------ PAGOS
+def registrar_pago(id_cliente, monto, fecha, concepto, estado="pagado"):
+    monto = validar_monto(monto)
+    fecha = validar_fecha(fecha)
+    concepto = validar_concepto(concepto)
+    estado = validar_estado(estado)
+    if not database.obtener_cliente(id_cliente):
+        raise ValidationError("Selecciona un cliente válido.")
+    database.crear_pago(id_cliente, monto, fecha, concepto, estado)
+
+
+def actualizar_pago(id_pago, monto, fecha, concepto, estado="pagado"):
+    monto = validar_monto(monto)
+    fecha = validar_fecha(fecha)
+    concepto = validar_concepto(concepto)
+    estado = validar_estado(estado)
+    if not database.obtener_pago(id_pago):
+        raise ValidationError("El pago seleccionado ya no existe.")
+    database.actualizar_pago(id_pago, monto, fecha, concepto, estado)
+
+
+def eliminar_pago(id_pago):
+    if not database.obtener_pago(id_pago):
+        raise ValidationError("El pago seleccionado ya no existe.")
+    database.eliminar_pago(id_pago)
+
+
+def historial_pagos(id_cliente=None, estado=None, desde=None, hasta=None):
+    """Historial de pagos con filtros opcionales."""
+    return database.listar_pagos(id_cliente, estado, desde, hasta)
+
+
+def estadisticas():
+    """(total_clientes, cantidad_pagos, total_recibido)."""
+    return database.estadisticas()
+
+
+# ------------------------------------------- PERÍODOS Y ESTADÍSTICAS
+def rango_defecto(meses=6):
+    """(desde, hasta): primeros días del mes hace 'meses-1' hasta hoy."""
+    hoy = datetime.date.today()
+    total = hoy.year * 12 + (hoy.month - 1) - (meses - 1)
+    ano, mes_cero = divmod(total, 12)
+    return datetime.date(ano, mes_cero + 1, 1).isoformat(), hoy.isoformat()
+
+
+def resumen_actual():
+    """Estadísticas reales para las tarjetas del dashboard."""
+    return database.resumen_actual()
+
+
+def datos_periodo(desde, hasta):
+    """Datos mensuales reales para los gráficos del dashboard."""
+    desde = validar_fecha(desde)
+    hasta = validar_fecha(hasta)
+    return database.datos_periodo(desde, hasta)
+
+
+def totales_periodo(desde, hasta):
+    """Totales de pagados/pendientes/vencidos de un rango."""
+    desde = validar_fecha(desde)
+    hasta = validar_fecha(hasta)
+    return database.totales_periodo(desde, hasta)
+
+
+def top_clientes(desde, hasta, limite=10):
+    """Clientes con mayores ingresos confirmados en un rango."""
+    desde = validar_fecha(desde)
+    hasta = validar_fecha(hasta)
+    return database.top_clientes(desde, hasta, limite)
+
+
+def pendientes_listado(desde=None, hasta=None):
+    """Pagos pendientes/vencidos del sistema."""
+    if desde:
+        desde = validar_fecha(desde)
+    if hasta:
+        hasta = validar_fecha(hasta)
+    return database.pendientes_listado(desde, hasta)
+
+
+# ------------------------------------------------------- INFORMES
+def _carpeta_reportes():
+    """Crea y devuelve la carpeta 'reportes' junto a la aplicación."""
+    ruta = Path(__file__).resolve().parent / "reportes"
+    ruta.mkdir(exist_ok=True)
+    return ruta
+
+
+def _nombre_archivo(base):
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return _carpeta_reportes() / f"{base}_{stamp}"
+
+
+def generar_informe(desde=None, hasta=None):
+    """Construye el contenido de un informe con datos reales de SQLite."""
+    if not desde or not hasta:
+        desde, hasta = rango_defecto()
+    desde = validar_fecha(desde)
+    hasta = validar_fecha(hasta)
+    return {
+        "desde": desde,
+        "hasta": hasta,
+        "generado": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "resumen": database.resumen_actual(),
+        "periodo": database.totales_periodo(desde, hasta),
+        "meses": database.datos_periodo(desde, hasta),
+        "top": database.top_clientes(desde, hasta),
+        "pendientes": database.pendientes_listado(desde, hasta),
+    }
+
+
+def exportar_informe_csv(informe):
+    """Exporta el informe a CSV (una sección por bloque de datos)."""
+    ruta = _nombre_archivo("informe_clientes_pagos")
+    with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        r = informe["resumen"]
+        p = informe["periodo"]
+        w.writerow(["INFORME DE CLIENTES Y PAGOS"])
+        w.writerow(["Período", informe["desde"], "hasta", informe["hasta"]])
+        w.writerow(["Generado", informe["generado"]])
+        w.writerow([])
+        w.writerow(["RESUMEN GENERAL"])
+        w.writerow(["Total de clientes", r["total_clientes"]])
+        w.writerow(["Clientes activos (30 días)", r["clientes_activos"]])
+        w.writerow(["Ingresos del mes actual (RD$)", f"{r['ingresos_mes']:.2f}"])
+        w.writerow(["Pagos del mes actual", r["pagos_mes"]])
+        w.writerow(["Pagos pendientes", r["pendientes"]])
+        w.writerow(["Monto pendiente (RD$)", f"{r['pendientes_monto']:.2f}"])
+        w.writerow(["Pagos vencidos", r["vencidos"]])
+        w.writerow(["Total recibido histórico (RD$)", f"{r['total_recibido']:.2f}"])
+        w.writerow([])
+        w.writerow(["TOTALES DEL PERÍODO"])
+        w.writerow(["Pagados", p["n_pagados"], f"{p['total_pagados']:.2f}"])
+        w.writerow(["Pendientes", p["n_pendientes"], f"{p['total_pendientes']:.2f}"])
+        w.writerow(["Vencidos", p["n_vencidos"]])
+        w.writerow([])
+        w.writerow(["INGRESOS POR MES"])
+        w.writerow(["Mes", "Pagos", "Ingresos (RD$)", "Pendiente (RD$)"])
+        for m in informe["meses"]:
+            w.writerow([m["mes"], m["cantidad"],
+                        f"{m['ingresos']:.2f}", f"{m['pendiente']:.2f}"])
+        w.writerow([])
+        w.writerow(["TOP CLIENTES"])
+        w.writerow(["Cliente", "Pagos confirmados", "Ingresos (RD$)"])
+        for t in informe["top"]:
+            w.writerow([t["nombre"], t["pagos"], f"{t['total']:.2f}"])
+        w.writerow([])
+        w.writerow(["PAGOS PENDIENTES / VENCIDOS"])
+        w.writerow(["Cliente", "Fecha", "Monto (RD$)", "Concepto", "Estado"])
+        for pag in informe["pendientes"]:
+            w.writerow([pag["nombre"], pag["fecha"],
+                        f"{pag['monto']:.2f}", pag["concepto"],
+                        estado_real(pag)])
+    return str(ruta)
+
+
+def exportar_informe_txt(informe):
+    """Exporta el informe a texto plano con formato legible."""
+    ruta = _nombre_archivo("informe_clientes_pagos")
+    r = informe["resumen"]
+    p = informe["periodo"]
+    lineas = [
+        "INFORME DE CLIENTES Y PAGOS",
+        "=" * 50,
+        f"Período analizado : {informe['desde']} al {informe['hasta']}",
+        f"Generado          : {informe['generado']}",
+        "",
+        "RESUMEN GENERAL",
+        "-" * 50,
+        f"Total de clientes................: {r['total_clientes']}",
+        f"Clientes activos (últ. 30 días)..: {r['clientes_activos']}",
+        f"Ingresos del mes actual..........: RD$ {r['ingresos_mes']:,.2f}",
+        f"Pagos del mes actual.............: {r['pagos_mes']}",
+        f"Pagos pendientes.................: {r['pendientes']}",
+        f"Monto pendiente..................: RD$ {r['pendientes_monto']:,.2f}",
+        f"Pagos vencidos...................: {r['vencidos']}",
+        f"Total recibido (histórico).......: RD$ {r['total_recibido']:,.2f}",
+        "",
+        f"TOTALES DEL PERÍODO ({informe['desde']} al {informe['hasta']})",
+        "-" * 50,
+        f"Pagados     : {p['n_pagados']:>4}  por RD$ {p['total_pagados']:,.2f}",
+        f"Pendientes  : {p['n_pendientes']:>4}  por RD$ {p['total_pendientes']:,.2f}",
+        f"Vencidos    : {p['n_vencidos']:>4}",
+        "",
+        "INGRESOS POR MES",
+        "-" * 50,
+    ]
+    for m in informe["meses"]:
+        lineas.append(
+            f"{m['mes']}  |  pagos: {m['cantidad']:>3}  |  "
+            f"ingresos: RD$ {m['ingresos']:>12,.2f}  |  "
+            f"pendiente: RD$ {m['pendiente']:>12,.2f}"
+        )
+    if not informe["meses"]:
+        lineas.append("(sin pagos registrados en el período)")
+    lineas.append("")
+    lineas.append("TOP CLIENTES POR INGRESOS")
+    lineas.append("-" * 50)
+    for i, t in enumerate(informe["top"], 1):
+        lineas.append(
+            f"{i:>2}. {t['nombre']:<30} pagos: {t['pagos']:>3}  "
+            f"ingresos: RD$ {t['total']:>12,.2f}"
+        )
+    if not informe["top"]:
+        lineas.append("(sin pagos confirmados en el período)")
+    lineas.append("")
+    lineas.append("PAGOS PENDIENTES / VENCIDOS")
+    lineas.append("-" * 50)
+    for pag in informe["pendientes"]:
+        lineas.append(
+            f"{pag['nombre']:<30} {pag['fecha']}  "
+            f"RD$ {pag['monto']:>12,.2f}  [{estado_real(pag)}]  {pag['concepto']}"
+        )
+    if not informe["pendientes"]:
+        lineas.append("(sin pagos pendientes)")
+    ruta.write_text("\n".join(lineas), encoding="utf-8")
+    return str(ruta)
+
+
+def exportar_historial_csv():
+    """Exporta todo el historial de pagos a CSV."""
+    ruta = _nombre_archivo("historial_pagos")
+    pagos = database.listar_pagos()
+    with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["ID", "Cliente", "Fecha", "Monto (RD$)", "Concepto", "Estado"])
+        for pag in pagos:
+            w.writerow([pag["id"], pag["nombre"], pag["fecha"],
+                        f"{pag['monto']:.2f}", pag["concepto"], estado_real(pag)])
+    return str(ruta)
+
+
+# ------------------------------------------------------ MANTENIMIENTO
+def respaldar_base_de_datos():
+    """Copia la base de datos a la carpeta 'respaldos' con fecha."""
+    carpeta = Path(__file__).resolve().parent / "respaldos"
+    carpeta.mkdir(exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    destino = carpeta / f"clientes_pagos_{stamp}.db"
+    shutil.copy2(database.DB_PATH, destino)
+    return str(destino)
+
+
+# -------------------------------------------------------- IDENTIDAD
+def obtener_identidad():
+    """Datos de identidad guardados en la configuración del sistema."""
+    return {
+        "empresa": database.config_obtener("empresa", "Mi Empresa"),
+        "usuario": database.config_obtener("usuario", "Administrador"),
+    }
+
+
+def guardar_identidad(empresa, usuario):
+    """Valida y guarda los datos mostrados en la barra lateral."""
+    empresa = empresa.strip()
+    usuario = usuario.strip()
+    if not empresa:
+        raise ValidationError("El nombre de la empresa no puede estar vacío.")
+    if len(empresa) > 40:
+        raise ValidationError("La empresa no puede superar los 40 caracteres.")
+    if not usuario:
+        raise ValidationError("El nombre del usuario no puede estar vacío.")
+    if len(usuario) > 40:
+        raise ValidationError("El usuario no puede superar los 40 caracteres.")
+    database.config_guardar("empresa", empresa)
+    database.config_guardar("usuario", usuario)
