@@ -227,9 +227,10 @@ def _carpeta_reportes():
     return ruta
 
 
-def _nombre_archivo(base):
+def _nombre_archivo(base, extension=""):
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    return _carpeta_reportes() / f"{base}_{stamp}"
+    nombre = f"{base}_{stamp}" + (extension or "")
+    return _carpeta_reportes() / nombre
 
 
 def generar_informe(desde=None, hasta=None):
@@ -252,7 +253,7 @@ def generar_informe(desde=None, hasta=None):
 
 def exportar_informe_csv(informe):
     """Exporta el informe a CSV (una sección por bloque de datos)."""
-    ruta = _nombre_archivo("informe_clientes_pagos")
+    ruta = _nombre_archivo("informe_clientes_pagos", ".csv")
     with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         r = informe["resumen"]
@@ -298,7 +299,7 @@ def exportar_informe_csv(informe):
 
 def exportar_informe_txt(informe):
     """Exporta el informe a texto plano con formato legible."""
-    ruta = _nombre_archivo("informe_clientes_pagos")
+    ruta = _nombre_archivo("informe_clientes_pagos", ".txt")
     r = informe["resumen"]
     p = informe["periodo"]
     lineas = [
@@ -359,9 +360,33 @@ def exportar_informe_txt(informe):
     return str(ruta)
 
 
+def exportar_clientes_csv(query=""):
+    """Exporta la lista de clientes (filtrada por búsqueda opcional) a CSV.
+
+    CSV con BOM para que Excel abra los acentos correctamente.
+    Devuelve la ruta del archivo generado.
+    """
+    ruta = _nombre_archivo("clientes", ".csv")
+    clientes = database.buscar_clientes(query) if query else database.listar_clientes()
+    with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["Nombre", "Teléfono", "Dirección", "Fecha de registro",
+                    "Total pagado (RD$)", "Pagos pendientes (RD$)"])
+        for cli in clientes:
+            pagos_cli = database.listar_pagos(id_cliente=cli["id"])
+            recibido = sum(p["monto"] for p in pagos_cli
+                           if p["estado"] == "pagado")
+            pendiente = sum(p["monto"] for p in pagos_cli
+                            if p["estado"] == "pendiente")
+            w.writerow([cli["nombre"], cli["telefono"] or "", cli["direccion"],
+                        cli["fecha_registro"], f"{recibido:.2f}",
+                        f"{pendiente:.2f}"])
+    return str(ruta)
+
+
 def exportar_historial_csv():
     """Exporta todo el historial de pagos a CSV."""
-    ruta = _nombre_archivo("historial_pagos")
+    ruta = _nombre_archivo("historial_pagos", ".csv")
     pagos = database.listar_pagos()
     with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)

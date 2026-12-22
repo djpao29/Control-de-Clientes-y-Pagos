@@ -1036,6 +1036,10 @@ class PaginaClientes(ctk.CTkFrame):
                                      texto_color="#FFFFFF", altura=36,
                                      comando=self.nuevo)
         self.btn_nuevo.pack(side="left")
+        self.btn_exportar = BotonAccion(fila, "Exportar", icono="⬇",
+                                        fg_color=C_PANEL2, altura=36,
+                                        comando=self.exportar)
+        self.btn_exportar.pack(side="left", padx=(8, 0))
         self.lbl_contador = ctk.CTkLabel(controles, text="", font=FONT_SMALL,
                                          text_color=C_SUB)
         self.lbl_contador.pack()
@@ -1069,6 +1073,27 @@ class PaginaClientes(ctk.CTkFrame):
                                 parent=self.winfo_toplevel())
             return True
         FormularioCliente(self.winfo_toplevel(), "Nuevo cliente", guardar=guardar)
+
+    def exportar(self):
+        """Exporta la lista de clientes visible (con filtro) a CSV."""
+        query = self.busqueda.get().strip()
+        if not database.listar_clientes():
+            messagebox.showinfo("Atención",
+                                "No hay clientes registrados para exportar.",
+                                parent=self.winfo_toplevel())
+            return
+        try:
+            ruta = logic.exportar_clientes_csv(query)
+        except OSError as e:
+            messagebox.showerror("Error al exportar", str(e),
+                                 parent=self.winfo_toplevel())
+            return
+        total = len(self.tabla._filas)
+        messagebox.showinfo(
+            "Exportación lista",
+            f"Se exportaron {total} cliente(s).\n\nArchivo:\n{ruta}",
+            parent=self.winfo_toplevel(),
+        )
 
     def editar_id(self, id_cliente):
         cliente = database.obtener_cliente(id_cliente)
