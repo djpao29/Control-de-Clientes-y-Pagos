@@ -4,10 +4,29 @@ Crea la base de datos automáticamente si no existe y provee
 las operaciones CRUD para clientes y pagos.
 """
 import datetime
+import os
 import sqlite3
+import sys
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent / "clientes_pagos.db"
+
+def _app_data_dir():
+    """Carpeta persistente para los datos del sistema.
+
+    En desarrollo se usa la carpeta del código; cuando la aplicación
+    está empaquetada (PyInstaller/onefile) se usa %LOCALAPPDATA% para
+    que los datos no se pierdan al cerrar el programa ni requieran
+    permisos de administrador.
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "ControlDeClientesYPagos"
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    return Path(__file__).resolve().parent
+
+
+DATA_DIR = _app_data_dir()
+DB_PATH = DATA_DIR / "clientes_pagos.db"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS clientes (
@@ -104,6 +123,7 @@ CREATE INDEX IF NOT EXISTS idx_venta_detalles_producto ON venta_detalles(product
 CREATE TABLE IF NOT EXISTS caja (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     venta_id    INTEGER REFERENCES ventas(id) ON DELETE SET NULL,
+    pago_id     INTEGER REFERENCES pagos(id) ON DELETE SET NULL,
     fecha       TEXT NOT NULL,
     hora        TEXT NOT NULL,
     metodo_pago TEXT NOT NULL CHECK (metodo_pago IN
@@ -149,6 +169,7 @@ def inicializar_bd():
             _migrar_clientes(conn)
             _migrar_pagos(conn)
             _migrar_ventas(conn)
+            _migrar_caja(conn)
             _semillar_configuracion(conn)
             conn.commit()
     except sqlite3.Error as e:
@@ -196,6 +217,17 @@ def _migrar_ventas(conn):
         conn.execute(
             "ALTER TABLE ventas ADD COLUMN impuesto REAL NOT NULL DEFAULT 0"
         )
+
+
+def _migrar_caja(conn):
+    """Añade la relación con pagos para mantener la caja sincronizada."""
+    columnas = {fila["name"] for fila in conn.execute("PRAGMA table_info(caja)")}
+    if "pago_id" not in columnas:
+        conn.execute(
+            "ALTER TABLE caja ADD COLUMN pago_id INTEGER "
+            "REFERENCES pagos(id) ON DELETE SET NULL"
+        )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_caja_pago ON caja(pago_id)")
 
 
 def _semillar_configuracion(conn):
@@ -382,7 +414,7 @@ def obtener_pago(id_pago):
 def crear_pago(id_cliente, monto, fecha, concepto, estado="pagado"):
     conn = conectar()
     try:
-        conn.execute(
+        cursor = conn.execute(
             "INSERT INTO pagos (cliente_id, monto, fecha, concepto, estado) "
             "VALUES (?, ?, ?, ?, ?)",
             (id_cliente, monto, fecha, concepto, estado),
@@ -390,10 +422,10 @@ def crear_pago(id_cliente, monto, fecha, concepto, estado="pagado"):
         # Un pago cobrado entra a la CAJA con su método efectivo por defecto.
         if estado == "pagado":
             conn.execute(
-                "INSERT INTO caja (venta_id, fecha, hora, metodo_pago, monto, "
-                "origen, detalle) VALUES (NULL, ?, '00:00:00', 'efectivo', ?, "
+                "INSERT INTO caja (venta_id, pago_id, fecha, hora, metodo_pago, monto, "
+                "origen, detalle) VALUES (NULL, ?, ?, '00:00:00', 'efectivo', ?, "
                 "'pago', ?)",
-                (fecha, monto, concepto),
+                (cursor.lastrowid, fecha, monto, concepto),
             )
         conn.commit()
     except sqlite3.Error as e:
@@ -412,15 +444,23 @@ def actualizar_pago(id_pago, monto, fecha, concepto, estado="pagado"):
             "UPDATE pagos SET monto = ?, fecha = ?, concepto = ?, estado = ? WHERE id = ?",
             (monto, fecha, concepto, estado, id_pago),
         )
-        # Una cuenta por cobrar que se marca como pagada entra a la CAJA.
-        if antes and antes["estado"] == "pendiente" and estado == "pagado":
+        if antes and antes["estado"] == "pagado" and estado == "pendiente":
+            conn.execute("DELETE FROM caja WHERE pago_id = ?", (id_pago,))
+        elif antes and antes["estado"] == "pendiente" and estado == "pagado":
             import datetime
+            conn.execute("DELETE FROM caja WHERE pago_id = ?", (id_pago,))
             conn.execute(
-                "INSERT INTO caja (venta_id, fecha, hora, metodo_pago, monto, "
-                "origen, detalle) VALUES (NULL, ?, ?, 'efectivo', ?, "
+                "INSERT INTO caja (venta_id, pago_id, fecha, hora, metodo_pago, monto, "
+                "origen, detalle) VALUES (NULL, ?, ?, ?, 'efectivo', ?, "
                 "'pago', ?)",
-                (fecha, datetime.datetime.now().strftime("%H:%M:%S"),
+                (id_pago, fecha, datetime.datetime.now().strftime("%H:%M:%S"),
                  monto, concepto),
+            )
+        elif antes and antes["estado"] == "pagado" and estado == "pagado":
+            conn.execute(
+                "UPDATE caja SET fecha = ?, monto = ?, detalle = ? "
+                "WHERE pago_id = ?",
+                (fecha, monto, concepto, id_pago),
             )
         conn.commit()
     except sqlite3.Error as e:
@@ -432,6 +472,7 @@ def actualizar_pago(id_pago, monto, fecha, concepto, estado="pagado"):
 def eliminar_pago(id_pago):
     conn = conectar()
     try:
+        conn.execute("DELETE FROM caja WHERE pago_id = ?", (id_pago,))
         conn.execute("DELETE FROM pagos WHERE id = ?", (id_pago,))
         conn.commit()
     except sqlite3.Error as e:
@@ -1104,9 +1145,19 @@ def anular_venta(id_venta, motivo=""):
         # --- Sincronización con la CAJA ---
         conn.execute("DELETE FROM caja WHERE venta_id = ?", (id_venta,))
         # --- Sincronización con cuentas por cobrar (solo si sigue pendiente) ---
+        concepto = _concepto_credito(venta["factura"])
+        pago_ids = conn.execute(
+            "SELECT id FROM pagos WHERE concepto = ?", (concepto,)
+        ).fetchall()
+        for pago in pago_ids:
+            conn.execute("DELETE FROM caja WHERE pago_id = ?", (pago["id"],))
         conn.execute(
-            "DELETE FROM pagos WHERE concepto = ? AND estado = 'pendiente'",
-            (_concepto_credito(venta["factura"]),),
+            "DELETE FROM caja WHERE origen = 'pago' AND detalle = ?",
+            (concepto,),
+        )
+        conn.execute(
+            "DELETE FROM pagos WHERE concepto = ?",
+            (concepto,),
         )
         conn.execute(
             "UPDATE ventas SET anulada = 1, motivo_anulacion = ? WHERE id = ?",

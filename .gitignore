@@ -19,6 +19,12 @@ dist/
 *.spec
 *.exe
 
+# Instalador generado con Inno Setup
+output_instalador/
+
+# Log del lanzador Ejecutar.bat
+ejecutar_log.txt
+
 # Entornos virtuales
 venv/
 .venv/

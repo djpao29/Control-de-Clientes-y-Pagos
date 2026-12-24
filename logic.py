@@ -222,7 +222,7 @@ def pendientes_listado(desde=None, hasta=None):
 # ------------------------------------------------------- INFORMES
 def _carpeta_reportes():
     """Crea y devuelve la carpeta 'reportes' junto a la aplicación."""
-    ruta = Path(__file__).resolve().parent / "reportes"
+    ruta = database.DATA_DIR / "reportes"
     ruta.mkdir(exist_ok=True)
     return ruta
 
@@ -412,7 +412,7 @@ def exportar_historial_csv():
 # ------------------------------------------------------ MANTENIMIENTO
 def respaldar_base_de_datos():
     """Copia la base de datos a la carpeta 'respaldos' con fecha."""
-    carpeta = Path(__file__).resolve().parent / "respaldos"
+    carpeta = database.DATA_DIR / "respaldos"
     carpeta.mkdir(exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     destino = carpeta / f"clientes_pagos_{stamp}.db"
@@ -596,6 +596,7 @@ def estado_inventario(producto):
         return "Agotado"
     if producto["cantidad"] <= producto["stock_minimo"]:
         return "Stock bajo"
+    return "Disponible"
 # --------------------------------------------------------- PUNTO DE VENTA
 METODOS_PAGO = ("efectivo", "transferencia", "tarjeta")
 METODOS_PAGO_ES = {"efectivo": "Efectivo",
@@ -804,5 +805,8 @@ def imprimir_comprobante(id_venta):
         raise ValidationError(
             "Impresión no disponible en este sistema, pero el comprobante "
             f"se generó en: {ruta}")
+    except OSError as e:
+        raise ValidationError(
+            f"No se pudo enviar a la impresora ({e}), pero el comprobante "
+            f"se generó en: {ruta}")
     return ruta
-    return "Disponible"
