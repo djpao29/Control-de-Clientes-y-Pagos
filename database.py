@@ -34,11 +34,6 @@ CREATE TABLE IF NOT EXISTS configuracion (
     valor TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS configuracion (
-    clave TEXT PRIMARY KEY,
-    valor TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS productos (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     nombre         TEXT NOT NULL,
@@ -69,6 +64,41 @@ CREATE INDEX IF NOT EXISTS idx_clientes_telefono ON clientes(telefono);
 CREATE INDEX IF NOT EXISTS idx_productos_nombre ON productos(nombre);
 CREATE INDEX IF NOT EXISTS idx_productos_categoria ON productos(categoria);
 CREATE INDEX IF NOT EXISTS idx_movimientos_producto ON movimientos_inventario(producto_id);
+
+CREATE TABLE IF NOT EXISTS ventas (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    factura         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    cliente_id      INTEGER REFERENCES clientes(id) ON DELETE SET NULL,
+    cliente_nombre  TEXT NOT NULL,
+    metodo_pago     TEXT NOT NULL CHECK (metodo_pago IN
+                    ('efectivo', 'transferencia', 'tarjeta')),
+    subtotal        REAL NOT NULL CHECK (subtotal > 0),
+    descuento       REAL NOT NULL DEFAULT 0 CHECK (descuento >= 0),
+    total           REAL NOT NULL CHECK (total > 0),
+    monto_recibido  REAL NOT NULL DEFAULT 0 CHECK (monto_recibido >= 0),
+    cambio          REAL NOT NULL DEFAULT 0 CHECK (cambio >= 0),
+    fecha           TEXT NOT NULL,
+    hora            TEXT NOT NULL,
+    anulada         INTEGER NOT NULL DEFAULT 0 CHECK (anulada IN (0, 1)),
+    motivo_anulacion TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS venta_detalles (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    venta_id        INTEGER NOT NULL
+                    REFERENCES ventas(id) ON DELETE CASCADE,
+    producto_id     INTEGER NOT NULL
+                    REFERENCES productos(id) ON DELETE CASCADE,
+    cantidad        INTEGER NOT NULL CHECK (cantidad > 0),
+    precio_unitario REAL NOT NULL CHECK (precio_unitario > 0),
+    subtotal        REAL NOT NULL CHECK (subtotal > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ventas_fecha ON ventas(fecha);
+CREATE INDEX IF NOT EXISTS idx_ventas_cliente ON ventas(cliente_id);
+CREATE INDEX IF NOT EXISTS idx_ventas_factura ON ventas(factura);
+CREATE INDEX IF NOT EXISTS idx_venta_detalles_venta ON venta_detalles(venta_id);
+CREATE INDEX IF NOT EXISTS idx_venta_detalles_producto ON venta_detalles(producto_id);
 """
 
 # Valores por defecto de la configuración del sistema
@@ -762,5 +792,235 @@ def resumen_inventario():
             "n_agotados": fila["n_agotados"] or 0,
             "n_bajos": fila["n_bajos"] or 0,
         }
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------------- VENTAS
+# La venta completa (cabecera + detalles + descuento de stock + movimientos
+# de inventario) se guarda en UNA sola transacción: si algo falla, se
+# revierte todo y nunca queda una venta incompleta ni stock desfasado.
+
+
+def _numero_factura(conn):
+    """Siguiente número de factura correlativo por año: F-2026-0001."""
+    ano = datetime.date.today().year
+    fila = conn.execute(
+        "SELECT COUNT(*) FROM ventas WHERE factura LIKE ?",
+        (f"F-{ano}-%",),
+    ).fetchone()
+    return f"F-{ano}-{fila[0] + 1:04d}"
+
+
+def listar_ventas(desde=None, hasta=None, query=None, solo_activas=False):
+    """Historial de ventas con filtros opcionales. Más recientes primero.
+
+    - desde/hasta: rango de fechas (AAAA-MM-DD, inclusivo).
+    - query: texto buscado en factura o nombre de cliente.
+    - solo_activas: True excluye las ventas anuladas.
+    """
+    conn = conectar()
+    try:
+        sql = ("SELECT v.id, v.factura, v.cliente_id, v.cliente_nombre, "
+               "v.metodo_pago, v.subtotal, v.descuento, v.total, "
+               "v.monto_recibido, v.cambio, v.fecha, v.hora, v.anulada, "
+               "v.motivo_anulacion FROM ventas v WHERE 1=1")
+        params = []
+        if solo_activas:
+            sql += " AND v.anulada = 0"
+        if desde:
+            sql += " AND v.fecha >= ?"
+            params.append(desde)
+        if hasta:
+            sql += " AND v.fecha <= ?"
+            params.append(hasta)
+        if query:
+            sql += " AND (v.factura LIKE ? COLLATE NOCASE OR " \
+                   "v.cliente_nombre LIKE ? COLLATE NOCASE)"
+            q = f"%{query.strip()}%"
+            params += [q, q]
+        sql += " ORDER BY v.fecha DESC, v.id DESC"
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def obtener_venta(id_venta):
+    """Una venta por su id, o None si no existe."""
+    conn = conectar()
+    try:
+        return conn.execute(
+            "SELECT id, factura, cliente_id, cliente_nombre, metodo_pago, "
+            "subtotal, descuento, total, monto_recibido, cambio, fecha, hora, "
+            "anulada, motivo_anulacion FROM ventas WHERE id = ?",
+            (id_venta,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def detalle_venta(id_venta):
+    """Líneas de una venta con nombre y código del producto."""
+    conn = conectar()
+    try:
+        return conn.execute(
+            "SELECT d.id, d.venta_id, d.producto_id, p.nombre, p.codigo, "
+            "d.cantidad, d.precio_unitario, d.subtotal "
+            "FROM venta_detalles d JOIN productos p ON p.id = d.producto_id "
+            "WHERE d.venta_id = ? ORDER BY d.id",
+            (id_venta,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def resumen_ventas(desde=None, hasta=None):
+    """KPIs reales de ventas: número de ventas activas y ingresos."""
+    conn = conectar()
+    try:
+        sql = ("SELECT COUNT(*) AS n_ventas, "
+               "COALESCE(SUM(total), 0) AS ingresos "
+               "FROM ventas WHERE anulada = 0")
+        params = []
+        if desde:
+            sql += " AND fecha >= ?"
+            params.append(desde)
+        if hasta:
+            sql += " AND fecha <= ?"
+            params.append(hasta)
+        fila = conn.execute(sql, params).fetchone()
+        return {"n_ventas": fila["n_ventas"], "ingresos": fila["ingresos"]}
+    finally:
+        conn.close()
+
+
+def crear_venta(cliente_id, cliente_nombre, metodo_pago,
+                subtotal, descuento, total, monto_recibido, cambio,
+                items):
+    """Guarda una venta completa en una sola transacción.
+
+    - items: lista de dicts con 'producto_id' y 'cantidad'.
+    - Verifica el stock de cada producto ANTES de escribir cualquier cosa.
+    - Descuenta existencias y registra el movimiento 'salida' por producto.
+    - Si cualquier paso falla, se revierte todo (rollback).
+    Devuelve la venta creada (con su factura asignada).
+    """
+    conn = conectar()
+    try:
+        # --- Validación de stock dentro de la misma transacción ---
+        agregado = {}
+        for item in items:
+            agregado[item["producto_id"]] = \
+                agregado.get(item["producto_id"], 0) + item["cantidad"]
+        for producto_id, cantidad in agregado.items():
+            fila = conn.execute(
+                "SELECT nombre, cantidad FROM productos WHERE id = ?",
+                (producto_id,),
+            ).fetchone()
+            if fila is None:
+                raise DatabaseError("Uno de los productos ya no existe.")
+            if cantidad > fila["cantidad"]:
+                raise DatabaseError(
+                    f"Stock insuficiente de '{fila['nombre']}': "
+                    f"hay {fila['cantidad']} disponibles y se piden {cantidad}."
+                )
+        # --- Cabecera de la venta ---
+        factura = _numero_factura(conn)
+        hoy = datetime.date.today().isoformat()
+        ahora = datetime.datetime.now().strftime("%H:%M:%S")
+        cursor = conn.execute(
+            "INSERT INTO ventas (factura, cliente_id, cliente_nombre, "
+            "metodo_pago, subtotal, descuento, total, monto_recibido, "
+            "cambio, fecha, hora) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (factura, cliente_id, cliente_nombre, metodo_pago,
+             subtotal, descuento, total, monto_recibido, cambio, hoy, ahora),
+        )
+        id_venta = cursor.lastrowid
+        # --- Detalles y descuento de inventario (por producto agregado) ---
+        for producto_id, cantidad in agregado.items():
+            producto = conn.execute(
+                "SELECT nombre, precio_venta FROM productos WHERE id = ?",
+                (producto_id,),
+            ).fetchone()
+            subtotal_linea = round(producto["precio_venta"] * cantidad, 2)
+            conn.execute(
+                "INSERT INTO venta_detalles (venta_id, producto_id, cantidad, "
+                "precio_unitario, subtotal) VALUES (?, ?, ?, ?, ?)",
+                (id_venta, producto_id, cantidad, producto["precio_venta"],
+                 subtotal_linea),
+            )
+            conn.execute(
+                "UPDATE productos SET cantidad = cantidad - ? WHERE id = ?",
+                (cantidad, producto_id),
+            )
+            conn.execute(
+                "INSERT INTO movimientos_inventario (producto_id, tipo, "
+                "cantidad, fecha, descripcion) VALUES (?, 'salida', ?, ?, ?)",
+                (producto_id, cantidad, hoy, f"Venta {factura}"),
+            )
+        conn.commit()
+        return obtener_venta(id_venta)
+    except DatabaseError:
+        conn.rollback()
+        raise
+    except sqlite3.Error as e:
+        conn.rollback()
+        raise DatabaseError(f"La venta no se completó: {e}") from e
+    finally:
+        conn.close()
+
+
+def anular_venta(id_venta, motivo=""):
+    """Anula una venta de forma segura y reversible.
+
+    Marca la venta como anulada (se conserva el historial), devuelve las
+    unidades al inventario y registra el movimiento 'entrada' por producto.
+    Todo en una sola transacción: si algo falla, no se modifica nada.
+    """
+    conn = conectar()
+    try:
+        venta = conn.execute(
+            "SELECT factura, anulada FROM ventas WHERE id = ?",
+            (id_venta,),
+        ).fetchone()
+        if venta is None:
+            raise DatabaseError("La venta no existe.")
+        if venta["anulada"]:
+            raise DatabaseError("Esta venta ya fue anulada.")
+        detalles = conn.execute(
+            "SELECT producto_id, cantidad FROM venta_detalles "
+            "WHERE venta_id = ?",
+            (id_venta,),
+        ).fetchall()
+        hoy = datetime.date.today().isoformat()
+        for det in detalles:
+            # El producto podría haber sido eliminado; se conserva la venta.
+            existe = conn.execute(
+                "SELECT 1 FROM productos WHERE id = ?",
+                (det["producto_id"],),
+            ).fetchone()
+            if existe:
+                conn.execute(
+                    "UPDATE productos SET cantidad = cantidad + ? WHERE id = ?",
+                    (det["cantidad"], det["producto_id"]),
+                )
+                conn.execute(
+                    "INSERT INTO movimientos_inventario (producto_id, tipo, "
+                    "cantidad, fecha, descripcion) VALUES (?, 'entrada', ?, ?, ?)",
+                    (det["producto_id"], det["cantidad"], hoy,
+                     f"Anulación de la venta {venta['factura']}"),
+                )
+        conn.execute(
+            "UPDATE ventas SET anulada = 1, motivo_anulacion = ? WHERE id = ?",
+            (motivo.strip(), id_venta),
+        )
+        conn.commit()
+        return obtener_venta(id_venta)
+    except DatabaseError:
+        conn.rollback()
+        raise
+    except sqlite3.Error as e:
+        conn.rollback()
+        raise DatabaseError(f"No se pudo anular la venta: {e}") from e
     finally:
         conn.close()

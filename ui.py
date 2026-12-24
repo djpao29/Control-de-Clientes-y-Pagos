@@ -46,6 +46,8 @@ ICONOS_NAV = {
     "pagos": "💳",
     "historial": "📜",
     "inventario": "📦",
+    "pos": "🛒",
+    "ventas": "🧾",
     "reportes": "📈",
     "configuracion": "⚙",
 }
@@ -54,6 +56,8 @@ ICONOS_TARJETAS = {
     "activos": "⚡",
     "ingresos": "💰",
     "pendientes": "⏳",
+    "ventas_mes": "🧾",
+    "ingresos_ventas": "💰",
 }
 
 MESES_ES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun",
@@ -160,6 +164,10 @@ def _color_de_estado(texto):
         return C_ROJO, str(texto)
     if "agotado" in t:
         return C_ROJO, str(texto)
+    if "anulada" in t:
+        return C_ROJO, str(texto)
+    if "activa" in t:
+        return C_VERDE, str(texto)
     if "stock bajo" in t:
         return C_AMARILLO, str(texto)
     if "entrada" in t:
@@ -985,7 +993,9 @@ class PaginaInicio(ctk.CTkFrame):
         for clave, titulo in [("total_clientes", "Total de clientes"),
                               ("clientes_activos", "Clientes activos"),
                               ("ingresos_mes", "Ingresos del mes"),
-                              ("pagos_pendientes", "Pagos pendientes")]:
+                              ("pagos_pendientes", "Pagos pendientes"),
+                              ("ventas_mes", "Ventas del mes"),
+                              ("ingresos_ventas", "Ingresos de ventas")]:
             self.kpis[clave] = self._tarjeta_kpi(caja_kpis, clave, titulo)
 
         # ------- Gráficos
@@ -1085,6 +1095,19 @@ class PaginaInicio(ctk.CTkFrame):
             partes.append(f"{resumen['vencidos']} vencido(s)")
         v_desc.configure(text=" · ".join(partes) if partes
                          else "Todo al día, sin pendientes")
+
+        # ------- KPIs de ventas reales del POS
+        hoy = logic.fecha_hoy()
+        ventas_mes = database.resumen_ventas(f"{hoy[:7]}-01", hoy)
+        v_cifra, v_desc = self.kpis["ventas_mes"]
+        v_cifra.configure(text=f"{ventas_mes['n_ventas']:,}")
+        v_desc.configure(
+            text="Facturas activas emitidas este mes"
+            if ventas_mes["n_ventas"] else "Sin ventas este mes")
+
+        v_cifra, v_desc = self.kpis["ingresos_ventas"]
+        v_cifra.configure(text=fmt_dinero(ventas_mes["ingresos"]))
+        v_desc.configure(text="Ingresos reales del POS este mes")
 
         # ------- Gráficos sobre datos reales del período
         filas_mes = logic.datos_periodo(desde, hasta)
@@ -1583,7 +1606,9 @@ class PaginaReportes(ctk.CTkFrame):
         for clave, titulo in [("pagados", "Pagos realizados"),
                               ("total_pagados", "Total recibido"),
                               ("pendientes", "Pagos pendientes"),
-                              ("vencidos", "Pagos vencidos")]:
+                              ("vencidos", "Pagos vencidos"),
+                              ("ventas", "Ventas (POS)"),
+                              ("ingresos_ventas", "Ingresos de ventas")]:
             self.kpis[clave] = self._kpi(interior_caja, clave, titulo)
 
         self.lbl_top = ctk.CTkLabel(self, text="Clientes con mayores ingresos del período",
@@ -1616,6 +1641,9 @@ class PaginaReportes(ctk.CTkFrame):
         self.kpis["total_pagados"].configure(text=fmt_dinero(totales["total_pagados"]))
         self.kpis["pendientes"].configure(text=f"{totales['n_pendientes']:,}")
         self.kpis["vencidos"].configure(text=f"{totales['n_vencidos']:,}")
+        ventas = database.resumen_ventas(desde, hasta)
+        self.kpis["ventas"].configure(text=f"{ventas['n_ventas']:,}")
+        self.kpis["ingresos_ventas"].configure(text=fmt_dinero(ventas["ingresos"]))
         top = logic.top_clientes(desde, hasta)
         filas = [(r["id"], [r["nombre"], str(r["pagos"]), f"{r['total']:,.2f}"])
                  for r in top]
@@ -2212,6 +2240,594 @@ class PaginaInventario(ctk.CTkFrame):
                              producto, guardar=guardar)
 
 
+# ---------------------------------------------------------- PUNTO DE VENTA
+class PaginaPOS(ctk.CTkFrame):
+    """Caja registradora: catálogo de productos, carrito y cobro con factura."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        self._carrito = {}          # producto_id -> {"producto": fila, "cantidad": int}
+        self._clientes = {}         # nombre -> id del cliente (None = ocasional)
+        self._ultima_venta = None   # id de la última venta registrada
+
+        # ------- Cabecera
+        cabecera = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                border_width=1, border_color=C_BORDE)
+        cabecera.pack(fill="x", padx=16, pady=(14, 10))
+        interior = ctk.CTkFrame(cabecera, fg_color="transparent")
+        interior.pack(side="left", padx=18, pady=12)
+        ctk.CTkLabel(interior, text="Punto de Venta", font=FONT_TITULO,
+                     text_color=C_TEXTO).pack(anchor="w")
+        ctk.CTkLabel(interior, text="Selecciona productos, cobra y emite tu comprobante",
+                     text_color=C_SUB, font=FONT_SMALL).pack(anchor="w")
+        controles = ctk.CTkFrame(cabecera, fg_color="transparent")
+        controles.pack(side="right", padx=14, pady=12)
+        self.busqueda = ctk.CTkEntry(controles, font=FONT, width=280, height=36,
+                                     placeholder_text="🔍  Nombre o código...")
+        _estilo_entrada(self.busqueda)
+        self.busqueda.pack(side="left")
+        self.busqueda.bind("<KeyRelease>", lambda e: self.refrescar_productos())
+        self.btn_act = BotonAccion(controles, "Actualizar", icono="🔄",
+                                   fg_color=C_PANEL2, altura=36, comando=self.refrescar)
+        self.btn_act.pack(side="left", padx=(8, 0))
+        self.lbl_contador = ctk.CTkLabel(controles, text="", font=FONT_SMALL,
+                                         text_color=C_SUB)
+        self.lbl_contador.pack()
+
+        # ------- Catálogo de productos y carrito
+        cuerpo = ctk.CTkFrame(self, fg_color="transparent")
+        cuerpo.pack(fill="both", expand=True, padx=16, pady=(4, 12))
+
+        caja_prod = ctk.CTkFrame(cuerpo, fg_color=C_PANEL, corner_radius=12,
+                                 border_width=1, border_color=C_BORDE)
+        caja_prod.pack(side="left", expand=True, fill="both", padx=(0, 10))
+        ctk.CTkLabel(caja_prod, text="Productos — clic para añadir al carrito",
+                     font=FONT_SUB, text_color=C_TEXTO).pack(anchor="w",
+                     padx=14, pady=(10, 0))
+        self.tabla_productos = TablaProfesional(
+            caja_prod, columnas=["Producto", "Precio", "Stock"],
+            anchos=[2.8, 1.3, 1.1], badge_col=2)
+        self.tabla_productos.pack(fill="both", expand=True, padx=12, pady=(4, 10))
+        self.tabla_productos.conectar_callback(self._agregar_por_id)
+
+        caja_carrito = ctk.CTkFrame(cuerpo, fg_color=C_PANEL, corner_radius=12,
+                                    border_width=1, border_color=C_BORDE)
+        caja_carrito.pack(side="left", fill="both", expand=True)
+        ctk.CTkLabel(caja_carrito, text="Carrito", font=FONT_SUB,
+                     text_color=C_TEXTO).pack(anchor="w", padx=14, pady=(10, 0))
+        self.caja_lineas = ctk.CTkScrollableFrame(caja_carrito,
+                                                  fg_color="transparent",
+                                                  height=230)
+        self.caja_lineas.pack(fill="both", expand=True, padx=10, pady=(2, 0))
+
+        # ------- Panel de totales
+        panel = ctk.CTkFrame(caja_carrito, fg_color=C_PANEL2, corner_radius=10)
+        panel.pack(fill="x", padx=10, pady=(6, 10))
+        fila1 = ctk.CTkFrame(panel, fg_color="transparent")
+        fila1.pack(fill="x", padx=12, pady=(10, 0))
+        self.lbl_subtotal = ctk.CTkLabel(fila1, text="Subtotal: —", font=FONT_MED,
+                                         text_color=C_TEXTO, anchor="w")
+        self.lbl_subtotal.pack(side="left")
+        self.lbl_descuento = ctk.CTkLabel(fila1, text="", font=FONT_SMALL,
+                                          text_color=C_SUB, anchor="w")
+        self.lbl_descuento.pack(side="right")
+        fila2 = ctk.CTkFrame(panel, fg_color="transparent")
+        fila2.pack(fill="x", padx=12)
+        self.lbl_total = ctk.CTkLabel(fila2, text="TOTAL: —", font=FONT_CIFRA,
+                                      text_color=C_ACENTO, anchor="w")
+        self.lbl_total.pack(side="left")
+        self.lbl_cambio = ctk.CTkLabel(fila2, text="", font=FONT_MED,
+                                       text_color=C_VERDE, anchor="w")
+        self.lbl_cambio.pack(side="right")
+
+        # ------- Cobro: cliente, método, descuento y efectivo
+        pago = ctk.CTkFrame(caja_carrito, fg_color="transparent")
+        pago.pack(fill="x", padx=12, pady=(2, 10))
+        fila_cli = ctk.CTkFrame(pago, fg_color="transparent")
+        fila_cli.pack(fill="x")
+        self.combo_cliente = ctk.CTkComboBox(fila_cli,
+                                             values=["Cliente ocasional"],
+                                             font=FONT_SMALL, width=190, height=32)
+        _estilo_combo(self.combo_cliente)
+        self.combo_cliente.set("Cliente ocasional")
+        self.combo_cliente.pack(side="left")
+        self.combo_metodo = ctk.CTkComboBox(fila_cli,
+                                            values=["Efectivo", "Transferencia",
+                                                    "Tarjeta"],
+                                            font=FONT_SMALL, width=125, height=32)
+        _estilo_combo(self.combo_metodo)
+        self.combo_metodo.set("Efectivo")
+        self.combo_metodo.configure(command=self._actualizar_cambio)
+        self.combo_metodo.pack(side="right")
+        fila_desc = ctk.CTkFrame(pago, fg_color="transparent")
+        fila_desc.pack(fill="x", pady=(6, 0))
+        self.entrada_descuento = ctk.CTkEntry(fila_desc, font=FONT_SMALL,
+                                              width=60, height=32,
+                                              placeholder_text="%")
+        _estilo_entrada(self.entrada_descuento)
+        self.entrada_descuento.pack(side="left")
+        self.entrada_descuento.bind("<KeyRelease>", lambda e: self._actualizar_cambio())
+        ctk.CTkLabel(fila_desc, text="Descuento", font=FONT_SMALL,
+                     text_color=C_SUB).pack(side="left", padx=(6, 0))
+        self.entrada_recibido = ctk.CTkEntry(fila_desc, font=FONT_SMALL,
+                                             width=100, height=32,
+                                             placeholder_text="Recibido RD$")
+        _estilo_entrada(self.entrada_recibido)
+        self.entrada_recibido.pack(side="right")
+        self.entrada_recibido.bind("<KeyRelease>", lambda e: self._actualizar_cambio())
+        fila_btn = ctk.CTkFrame(pago, fg_color="transparent")
+        fila_btn.pack(fill="x", pady=(8, 0))
+        self.btn_confirmar = BotonAccion(fila_btn, "Confirmar venta", icono="✔",
+                                         fg_color=C_ACENTO, hover_color=C_ACENTO_H,
+                                         texto_color="#FFFFFF", altura=36,
+                                         comando=self.confirmar)
+        self.btn_confirmar.pack(side="left", expand=True, fill="x")
+        self.btn_imprimir = BotonAccion(fila_btn, "Imprimir", icono="🖨",
+                                        fg_color=C_PANEL2, altura=36,
+                                        comando=self.imprimir_ultima)
+        self.btn_imprimir.pack(side="right", padx=(8, 0))
+        self.btn_vaciar = BotonAccion(fila_btn, "Vaciar", icono="🗑",
+                                      fg_color=C_PANEL2, altura=36,
+                                      comando=self.vaciar)
+        self.btn_vaciar.pack(side="right", padx=(0, 8))
+
+        self.refrescar()
+
+    # -------------------------------------------------- catálogo y carrito
+    def refrescar(self):
+        """Relee productos y clientes, y redibuja el carrito."""
+        self.refrescar_productos()
+        self._cargar_clientes()
+        self._render_carrito()
+
+    def refrescar_productos(self):
+        query = self.busqueda.get().strip()
+        productos = database.listar_productos(query=query or None)
+        filas = [(r["id"], [r["nombre"], fmt_dinero(r["precio_venta"]),
+                            f"{r['cantidad']} uds. · "
+                            f"{logic.estado_inventario(r)}"])
+                 for r in productos]
+        self.tabla_productos.cargar(filas)
+        self.lbl_contador.configure(text=f"{len(filas)} producto(s)")
+
+    def _cargar_clientes(self):
+        clientes = database.listar_clientes()
+        self._clientes = {c["nombre"]: c["id"] for c in clientes}
+        valores = ["Cliente ocasional"] + [c["nombre"] for c in clientes]
+        self.combo_cliente.configure(values=valores)
+        actual = self.combo_cliente.get()
+        if actual not in valores:
+            self.combo_cliente.set("Cliente ocasional")
+
+    def _agregar_por_id(self, id_producto):
+        producto = database.obtener_producto(id_producto)
+        if producto is None:
+            return
+        if producto["cantidad"] == 0:
+            messagebox.showinfo("Sin stock",
+                                f"'{producto['nombre']}' está agotado.\n\n"
+                                "Registra una entrada desde la sección "
+                                "'Inventario'.",
+                                parent=self.winfo_toplevel())
+            return
+        datos = self._carrito.get(id_producto)
+        if datos and datos["cantidad"] + 1 > producto["cantidad"]:
+            messagebox.showwarning("Stock limitado",
+                                   f"Solo hay {producto['cantidad']} uds. "
+                                   f"de '{producto['nombre']}'.",
+                                   parent=self.winfo_toplevel())
+            return
+        if datos:
+            datos["cantidad"] += 1
+        else:
+            self._carrito[id_producto] = {"producto": producto, "cantidad": 1}
+        self._render_carrito()
+
+    def _cambiar(self, id_producto, delta):
+        datos = self._carrito.get(id_producto)
+        if datos is None:
+            return
+        nueva = datos["cantidad"] + delta
+        if nueva <= 0:
+            self._quitar(id_producto)
+            return
+        if nueva > datos["producto"]["cantidad"]:
+            messagebox.showwarning("Stock limitado",
+                                   f"Solo hay {datos['producto']['cantidad']} "
+                                   f"uds. de '{datos['producto']['nombre']}'.",
+                                   parent=self.winfo_toplevel())
+            return
+        datos["cantidad"] = nueva
+        self._render_carrito()
+
+    def _quitar(self, id_producto):
+        self._carrito.pop(id_producto, None)
+        self._render_carrito()
+
+    def vaciar(self):
+        self._carrito.clear()
+        self.entrada_recibido.delete(0, tk.END)
+        self._render_carrito()
+
+    def _render_carrito(self):
+        """Redibuja las líneas del carrito y los totales en vivo."""
+        for widget in self.caja_lineas.winfo_children():
+            widget.destroy()
+        if not self._carrito:
+            caja = ctk.CTkFrame(self.caja_lineas, fg_color=C_PANEL2,
+                                corner_radius=10)
+            caja.pack(fill="x", pady=4)
+            ctk.CTkLabel(caja, text="El carrito está vacío.\n"
+                                    "Haz clic en un producto para añadirlo.",
+                         text_color=C_SUB, font=FONT_SMALL).pack(pady=10)
+        else:
+            for i, (id_prod, datos) in enumerate(self._carrito.items()):
+                base = C_PANEL if i % 2 else C_PANEL2
+                fila = ctk.CTkFrame(self.caja_lineas, fg_color=base,
+                                    corner_radius=8)
+                fila.pack(fill="x", pady=3)
+                ctk.CTkLabel(fila, text=datos["producto"]["nombre"],
+                             font=FONT, text_color=C_TEXTO, width=150,
+                             anchor="w").pack(side="left", padx=(10, 0), pady=4)
+                ctk.CTkButton(fila, text="➖", width=30, height=26,
+                              font=FONT_SMALL, fg_color=C_CARD2,
+                              hover_color="#2C3E5C", text_color=C_TEXTO,
+                              command=lambda k=id_prod: self._cambiar(k, -1)).pack(
+                    side="left", padx=(0, 4))
+                ctk.CTkLabel(fila, text=str(datos["cantidad"]),
+                             font=FONT_MED, text_color=C_TEXTO, width=30).pack(
+                    side="left")
+                ctk.CTkButton(fila, text="➕", width=30, height=26,
+                              font=FONT_SMALL, fg_color=C_CARD2,
+                              hover_color="#2C3E5C", text_color=C_TEXTO,
+                              command=lambda k=id_prod: self._cambiar(k, 1)).pack(
+                    side="left", padx=(4, 8))
+                sub = datos["producto"]["precio_venta"] * datos["cantidad"]
+                ctk.CTkLabel(fila, text=fmt_dinero(sub), font=FONT_MED,
+                             text_color=C_CLARO, width=110,
+                             anchor="e").pack(side="right")
+                ctk.CTkButton(fila, text="✕", width=30, height=26,
+                              font=FONT_SIMBOLO, fg_color="transparent",
+                              hover_color="#4A2026", text_color="#F16A63",
+                              command=lambda k=id_prod: self._quitar(k)).pack(
+                    side="right", padx=(4, 8))
+
+        # ------- Totales en vivo
+        subtotal = sum(d["producto"]["precio_venta"] * d["cantidad"]
+                       for d in self._carrito.values())
+        try:
+            pct = float(self.entrada_descuento.get().replace(",", ".") or 0)
+        except ValueError:
+            pct = 0.0
+        if not (0 <= pct <= 100):
+            pct = 0.0
+        descuento = round(subtotal * pct / 100, 2)
+        total = round(subtotal - descuento, 2)
+        self.lbl_subtotal.configure(text=f"Subtotal: {fmt_dinero(subtotal)}")
+        self.lbl_descuento.configure(
+            text=f"Descuento: {fmt_dinero(descuento)}" if descuento > 0 else "")
+        self.lbl_total.configure(
+            text=f"TOTAL: {fmt_dinero(total)}" if total > 0 else "TOTAL: —")
+        self._actualizar_cambio(total)
+
+    def _actualizar_cambio(self, total=None):
+        """Muestra el cambio en vivo cuando el método es efectivo."""
+        if total is None:
+            subtotal = sum(d["producto"]["precio_venta"] * d["cantidad"]
+                           for d in self._carrito.values())
+            try:
+                pct = float(self.entrada_descuento.get().replace(",", ".") or 0)
+            except ValueError:
+                pct = 0.0
+            if not (0 <= pct <= 100):
+                pct = 0.0
+            total = round(subtotal * (1 - pct / 100), 2)
+        if self.combo_metodo.get() != "Efectivo" or total <= 0:
+            self.lbl_cambio.configure(text="")
+            return
+        try:
+            recibido = float(self.entrada_recibido.get().replace(",", ".") or 0)
+        except ValueError:
+            recibido = 0.0
+        if recibido <= 0:
+            self.lbl_cambio.configure(text="")
+        elif recibido < total:
+            self.lbl_cambio.configure(
+                text=f"Faltan {fmt_dinero(round(total - recibido, 2))}",
+                text_color=C_ROJO)
+        else:
+            self.lbl_cambio.configure(
+                text=f"Cambio: {fmt_dinero(round(recibido - total, 2))}",
+                text_color=C_VERDE)
+
+    # -------------------------------------------------------------- cobro
+    def confirmar(self):
+        """Valida y registra la venta; pregunta si se imprime el comprobante."""
+        items = [{"producto": d["producto"], "cantidad": d["cantidad"]}
+                 for d in self._carrito.values()]
+        nombre = self.combo_cliente.get()
+        cliente_id = self._clientes.get(nombre) if nombre != "Cliente ocasional" else None
+        metodo = {"Efectivo": "efectivo",
+                  "Transferencia": "transferencia",
+                  "Tarjeta": "tarjeta"}[self.combo_metodo.get()]
+        try:
+            venta = logic.confirmar_venta(cliente_id, nombre, metodo,
+                                          self.entrada_descuento.get(), items,
+                                          self.entrada_recibido.get()
+                                          if metodo == "efectivo" else "")
+        except (logic.ValidationError, database.DatabaseError) as e:
+            messagebox.showerror("Venta no completada", str(e),
+                                 parent=self.winfo_toplevel())
+            return
+        self._ultima_venta = venta["id"]
+        self.vaciar()
+        self.refrescar()
+        self.app.actualizar_todo()
+        mensaje = (f"Venta {venta['factura']} registrada.\n\n"
+                   f"Cliente: {venta['cliente_nombre']}\n"
+                   f"Total: {fmt_dinero(venta['total'])}")
+        if venta["metodo_pago"] == "efectivo":
+            mensaje += f"\nRecibido: {fmt_dinero(venta['monto_recibido'])}" \
+                       f"\nCambio: {fmt_dinero(venta['cambio'])}"
+        if messagebox.askyesno("Venta exitosa",
+                               mensaje + "\n\n¿Imprimir el comprobante?",
+                               parent=self.winfo_toplevel()):
+            self._imprimir(venta["id"])
+
+    def imprimir_ultima(self):
+        if self._ultima_venta is None:
+            messagebox.showinfo("Atención",
+                                "Aún no hay una venta reciente para imprimir.\n\n"
+                                "Confirma una venta primero.",
+                                parent=self.winfo_toplevel())
+            return
+        self._imprimir(self._ultima_venta)
+
+    def _imprimir(self, id_venta):
+        try:
+            ruta = logic.imprimir_comprobante(id_venta)
+        except (logic.ValidationError, database.DatabaseError) as e:
+            messagebox.showerror("Error al imprimir", str(e),
+                                 parent=self.winfo_toplevel())
+            return
+        messagebox.showinfo("Comprobante",
+                            f"Comprobante enviado a la impresora.\n\nArchivo:\n{ruta}",
+                            parent=self.winfo_toplevel())
+
+
+# ------------------------------------------------------------------ VENTAS
+class VentanaDetalleVenta(ctk.CTkToplevel):
+    """Ventana modal con el detalle de una venta: líneas, totales y estados."""
+
+    def __init__(self, parent, id_venta):
+        super().__init__(parent)
+        self.id_venta = id_venta
+        venta = database.obtener_venta(id_venta)
+        if venta is None:
+            self.destroy()
+            return
+        detalles = database.detalle_venta(id_venta)
+        self.title(f"Venta {venta['factura']}")
+        self.configure(fg_color=C_FONDO)
+        self.resizable(False, False)
+        self.transient(parent.winfo_toplevel())
+        self.attributes("-topmost", True)
+        self.geometry("560x560")
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+        cab = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                           border_width=1, border_color=C_BORDE)
+        cab.pack(fill="x", padx=14, pady=(12, 6))
+        interior = ctk.CTkFrame(cab, fg_color="transparent")
+        interior.pack(fill="x", padx=14, pady=10)
+        ctk.CTkLabel(interior, text=f"Factura {venta['factura']}",
+                     font=FONT_MED, text_color=C_TEXTO).pack(side="left")
+        estado = "Anulada" if venta["anulada"] else "Activa"
+        color, etiqueta = _color_de_estado(estado)
+        badge = ctk.CTkLabel(interior, text=etiqueta, fg_color=color,
+                             text_color="#FFFFFF", corner_radius=8,
+                             font=("Segoe UI", 11, "bold"), width=70)
+        badge.pack(side="right")
+        ctk.CTkLabel(interior, text=f"{venta['fecha']}  {venta['hora']}",
+                     font=FONT_SMALL, text_color=C_SUB).pack(side="right",
+                     padx=(0, 10))
+
+        info = ctk.CTkFrame(self, fg_color=C_PANEL2, corner_radius=10)
+        info.pack(fill="x", padx=14, pady=(0, 6))
+        filas_info = [
+            ("Cliente", venta["cliente_nombre"]),
+            ("Método de pago", logic.METODOS_PAGO_ES.get(
+                venta["metodo_pago"], venta["metodo_pago"])),
+        ]
+        if venta["anulada"]:
+            filas_info.append(("Motivo de anulación",
+                               venta["motivo_anulacion"] or "—"))
+        for clave, valor in filas_info:
+            fila = ctk.CTkFrame(info, fg_color="transparent")
+            fila.pack(fill="x")
+            ctk.CTkLabel(fila, text=clave, font=FONT_SMALL,
+                         text_color=C_SUB, width=130,
+                         anchor="w").pack(side="left", padx=(12, 0), pady=4)
+            ctk.CTkLabel(fila, text=valor, font=FONT,
+                         text_color=C_TEXTO, anchor="w").pack(side="left")
+
+        caja = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        caja.pack(fill="both", expand=True, padx=14, pady=(4, 6))
+        for i, det in enumerate(detalles):
+            base = C_PANEL if i % 2 else C_PANEL2
+            fila = ctk.CTkFrame(caja, fg_color=base, corner_radius=8)
+            fila.pack(fill="x", pady=2)
+            ctk.CTkLabel(fila, text=det["nombre"], font=FONT,
+                         text_color=C_TEXTO, width=220, anchor="w").pack(
+                side="left", padx=(10, 0), pady=5)
+            ctk.CTkLabel(fila, text=f"{det['cantidad']} x "
+                                    f"{fmt_dinero(det['precio_unitario'])}",
+                         font=FONT_SMALL, text_color=C_SUB, width=150,
+                         anchor="w").pack(side="left")
+            ctk.CTkLabel(fila, text=fmt_dinero(det["subtotal"]),
+                         font=FONT_MED, text_color=C_CLARO,
+                         anchor="e").pack(side="right", padx=(0, 10))
+
+        tot = ctk.CTkFrame(self, fg_color=C_PANEL2, corner_radius=10)
+        tot.pack(fill="x", padx=14, pady=(0, 8))
+        for texto in [f"Subtotal: {fmt_dinero(venta['subtotal'])}",
+                      f"Descuento: {fmt_dinero(venta['descuento'])}",
+                      f"TOTAL: {fmt_dinero(venta['total'])}"]:
+            ctk.CTkLabel(tot, text=texto, font=FONT_MED,
+                         text_color=C_TEXTO, anchor="w").pack(
+                anchor="w", padx=14,
+                pady=(6 if texto.startswith("TOTAL") else 2, 2))
+        if venta["metodo_pago"] == "efectivo":
+            ctk.CTkLabel(tot, text=f"Recibido: {fmt_dinero(venta['monto_recibido'])}"
+                                   f"   ·   Cambio: {fmt_dinero(venta['cambio'])}",
+                         font=FONT_SMALL, text_color=C_SUB, anchor="w").pack(
+                anchor="w", padx=14, pady=(2, 6))
+
+        btns = ctk.CTkFrame(self, fg_color="transparent")
+        btns.pack(fill="x", padx=14, pady=(0, 12))
+        self.btn_imprimir = BotonAccion(btns, "Imprimir comprobante", icono="🖨",
+                                        fg_color=C_ACENTO, hover_color=C_ACENTO_H,
+                                        texto_color="#FFFFFF", altura=36,
+                                        comando=self.imprimir)
+        self.btn_imprimir.pack(side="left", expand=True, fill="x")
+        self.btn_cerrar = BotonAccion(btns, "Cerrar", altura=36,
+                                      comando=self.destroy)
+        self.btn_cerrar.pack(side="right", padx=(8, 0))
+
+    def imprimir(self):
+        try:
+            ruta = logic.imprimir_comprobante(self.id_venta)
+        except (logic.ValidationError, database.DatabaseError) as e:
+            messagebox.showerror("Error al imprimir", str(e), parent=self)
+            return
+        messagebox.showinfo("Comprobante",
+                            f"Comprobante enviado a la impresora.\n\nArchivo:\n{ruta}",
+                            parent=self)
+
+
+class PaginaVentas(ctk.CTkFrame):
+    """Historial de ventas del POS: búsqueda, KPIs, detalle y anulación."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+
+        cabecera = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                border_width=1, border_color=C_BORDE)
+        cabecera.pack(fill="x", padx=16, pady=(14, 10))
+        interior = ctk.CTkFrame(cabecera, fg_color="transparent")
+        interior.pack(side="left", padx=18, pady=12)
+        ctk.CTkLabel(interior, text="Ventas", font=FONT_TITULO,
+                     text_color=C_TEXTO).pack(anchor="w")
+        ctk.CTkLabel(interior, text="Facturas emitidas en el Punto de Venta",
+                     text_color=C_SUB, font=FONT_SMALL).pack(anchor="w")
+        controles = ctk.CTkFrame(cabecera, fg_color="transparent")
+        controles.pack(side="right", padx=14, pady=12)
+        fila = ctk.CTkFrame(controles, fg_color="transparent")
+        fila.pack()
+        self.busqueda = ctk.CTkEntry(fila, font=FONT, width=280, height=36,
+                                     placeholder_text="🔍  Buscar por factura o cliente...")
+        _estilo_entrada(self.busqueda)
+        self.busqueda.pack(side="left", padx=(0, 8))
+        self.busqueda.bind("<KeyRelease>", lambda e: self.refrescar())
+        self.combo_filtro = ctk.CTkComboBox(fila, values=["Todas", "Solo activas"],
+                                            font=FONT, width=110, height=36)
+        _estilo_combo(self.combo_filtro)
+        self.combo_filtro.set("Todas")
+        self.combo_filtro.configure(command=lambda v: self.refrescar())
+        self.combo_filtro.pack(side="left", padx=(0, 8))
+        self.btn_act = BotonAccion(fila, "Actualizar", icono="🔄",
+                                   fg_color=C_PANEL2, altura=36,
+                                   comando=self.refrescar)
+        self.btn_act.pack(side="left")
+
+        # ------- KPIs del mes actual
+        caja_kpis = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                 border_width=1, border_color=C_BORDE)
+        caja_kpis.pack(fill="x", padx=16)
+        interior_k = ctk.CTkFrame(caja_kpis, fg_color="transparent")
+        interior_k.pack(fill="x", padx=10, pady=8)
+        self.kpis = {}
+        for clave, titulo in [("ventas_mes", "Ventas del mes"),
+                              ("ingresos_mes", "Ingresos del mes")]:
+            self.kpis[clave] = self._kpi(interior_k, clave, titulo)
+
+        self.tabla = TablaProfesional(self,
+                                      columnas=["Factura", "Cliente", "Método",
+                                                "Fecha", "Total", "Estado"],
+                                      anchos=[1.2, 2.0, 1.2, 1.0, 1.2, 1.0],
+                                      badge_col=5, acciones=True)
+        self.tabla.pack(fill="both", expand=True, padx=16, pady=(4, 14))
+        self.tabla.conectar_acciones(self.ver_detalle, self.anular_id)
+        self.refrescar()
+
+    def _kpi(self, padre, clave, titulo):
+        caja = ctk.CTkFrame(padre, fg_color=C_PANEL2, corner_radius=10,
+                            border_width=1, border_color=C_BORDE)
+        caja.pack(side="left", expand=True, fill="x", padx=(0, 8))
+        ctk.CTkLabel(caja, text=titulo, font=FONT_SMALL,
+                     text_color=C_SUB).pack(padx=14, pady=(10, 0), anchor="w")
+        valor = ctk.CTkLabel(caja, text="—", font=FONT_CIFRA,
+                             text_color=C_TEXTO, anchor="w")
+        valor.pack(padx=14, pady=(2, 10), anchor="w")
+        return valor
+
+    def refrescar(self):
+        """Recarga KPIs del mes y el historial con el filtro activo."""
+        hoy = logic.fecha_hoy()
+        ventas_mes = database.resumen_ventas(f"{hoy[:7]}-01", hoy)
+        self.kpis["ventas_mes"].configure(text=f"{ventas_mes['n_ventas']:,}")
+        self.kpis["ingresos_mes"].configure(text=fmt_dinero(ventas_mes["ingresos"]))
+        query = self.busqueda.get().strip()
+        solo_activas = self.combo_filtro.get() == "Solo activas"
+        ventas = database.listar_ventas(query=query or None,
+                                        solo_activas=solo_activas)
+        filas = [(v["id"], [v["factura"], v["cliente_nombre"],
+                            logic.METODOS_PAGO_ES.get(v["metodo_pago"],
+                                                      v["metodo_pago"]),
+                            v["fecha"], fmt_dinero(v["total"]),
+                            "Anulada" if v["anulada"] else "Activa"])
+                 for v in ventas]
+        self.tabla.cargar(filas)
+        self.app.actualizar_todo()
+
+    def ver_detalle(self, id_venta):
+        """Abre la ventana modal con el detalle de la venta."""
+        VentanaDetalleVenta(self.winfo_toplevel(), id_venta)
+
+    def anular_id(self, id_venta):
+        """Anula la venta con confirmación; el stock se devuelve al inventario."""
+        venta = database.obtener_venta(id_venta)
+        if venta is None:
+            return
+        if venta["anulada"]:
+            messagebox.showinfo("Ya anulada",
+                                f"La venta {venta['factura']} ya fue anulada.",
+                                parent=self.winfo_toplevel())
+            return
+        if not messagebox.askyesno(
+                "Anular venta",
+                f"¿Anular la venta {venta['factura']} ({fmt_dinero(venta['total'])})?\n\n"
+                "Las unidades se devolverán al inventario y la venta "
+                "quedará marcada como 'Anulada' en el historial.",
+                parent=self.winfo_toplevel()):
+            return
+        try:
+            logic.anular_venta(id_venta, motivo="Anulada desde el historial de ventas")
+        except logic.ValidationError as e:
+            messagebox.showerror("Error", str(e), parent=self.winfo_toplevel())
+            return
+        self.refrescar()
+        messagebox.showinfo("Éxito",
+                            f"Venta {venta['factura']} anulada.\n\n"
+                            "El stock se devolvió al inventario.",
+                            parent=self.winfo_toplevel())
+
+
 class Sidebar(ctk.CTkFrame):
     """Barra lateral fija: logotipo, perfil del usuario, estado y navegación."""
 
@@ -2305,6 +2921,8 @@ class Sidebar(ctk.CTkFrame):
             ("pagos", "Pagos"),
             ("historial", "Historial de pagos"),
             ("inventario", "Inventario"),
+            ("pos", "Punto de Venta"),
+            ("ventas", "Ventas"),
             ("reportes", "Reportes"),
             ("configuracion", "Configuración"),
         ]
@@ -2469,6 +3087,8 @@ class App(ctk.CTk):
         self.paginas["pagos"] = PaginaPagos(self.contenido, self)
         self.paginas["historial"] = PaginaHistorial(self.contenido, self)
         self.paginas["inventario"] = PaginaInventario(self.contenido, self)
+        self.paginas["pos"] = PaginaPOS(self.contenido, self)
+        self.paginas["ventas"] = PaginaVentas(self.contenido, self)
         self.paginas["reportes"] = PaginaReportes(self.contenido, self)
         self.paginas["configuracion"] = PaginaConfiguracion(self.contenido, self)
 
@@ -2489,6 +3109,10 @@ class App(ctk.CTk):
             self.paginas["historial"].refrescar()
         elif destino == "inventario":
             self.paginas["inventario"].refrescar()
+        elif destino == "pos":
+            self.paginas["pos"].refrescar()
+        elif destino == "ventas":
+            self.paginas["ventas"].refrescar()
         elif destino == "reportes":
             self.paginas["reportes"].refrescar()
         # Configuración se recarga al entrar (identidad puede haber cambiado)
@@ -2524,7 +3148,9 @@ class App(ctk.CTk):
             f"Clientes registrados: {informe['resumen']['total_clientes']}\n"
             f"Pagos del período: {p['n_pagados'] + p['n_pendientes'] + p['n_vencidos']}\n"
             f"Total recibido: {fmt_dinero(p['total_pagados'])}\n"
-            f"Pendiente por cobrar: {fmt_dinero(p['total_pendientes'])}\n\n"
+            f"Pendiente por cobrar: {fmt_dinero(p['total_pendientes'])}\n"
+            f"Ventas del período: {informe['ventas']['n_ventas']} · "
+            f"{fmt_dinero(informe['ventas']['ingresos'])}\n\n"
             "Puedes exportarlo en CSV o TXT desde la sección 'Reportes'.",
             parent=self)
 

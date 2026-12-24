@@ -248,6 +248,7 @@ def generar_informe(desde=None, hasta=None):
         "meses": database.datos_periodo(desde, hasta),
         "top": database.top_clientes(desde, hasta),
         "pendientes": database.pendientes_listado(desde, hasta),
+        "ventas": database.resumen_ventas(desde, hasta),
     }
 
 
@@ -294,6 +295,11 @@ def exportar_informe_csv(informe):
             w.writerow([pag["nombre"], pag["fecha"],
                         f"{pag['monto']:.2f}", pag["concepto"],
                         estado_real(pag)])
+        w.writerow([])
+        w.writerow(["VENTAS DEL PERÍODO (POS)"])
+        v = informe.get("ventas", {})
+        w.writerow(["Ventas activas", v.get("n_ventas", 0)])
+        w.writerow(["Ingresos de ventas (RD$)", f"{v.get('ingresos', 0):.2f}"])
     return str(ruta)
 
 
@@ -356,6 +362,12 @@ def exportar_informe_txt(informe):
         )
     if not informe["pendientes"]:
         lineas.append("(sin pagos pendientes)")
+    lineas.append("")
+    lineas.append("VENTAS DEL PERÍODO (POS)")
+    lineas.append("-" * 50)
+    v = informe.get("ventas", {})
+    lineas.append(f"Ventas activas.............: {v.get('n_ventas', 0)}")
+    lineas.append(f"Ingresos de ventas.........: RD$ {v.get('ingresos', 0):,.2f}")
     ruta.write_text("\n".join(lineas), encoding="utf-8")
     return str(ruta)
 
@@ -430,6 +442,9 @@ def guardar_identidad(empresa, usuario):
     if len(usuario) > 40:
         raise ValidationError("El usuario no puede superar los 40 caracteres.")
     database.config_guardar("empresa", empresa)
+    database.config_guardar("usuario", usuario)
+
+
 # ------------------------------------------------------------ INVENTARIO
 def _numero_positivo(texto, campo):
     """Convierte texto a float positivo; error claro si no lo es."""
@@ -581,5 +596,170 @@ def estado_inventario(producto):
         return "Agotado"
     if producto["cantidad"] <= producto["stock_minimo"]:
         return "Stock bajo"
+# --------------------------------------------------------- PUNTO DE VENTA
+METODOS_PAGO = ("efectivo", "transferencia", "tarjeta")
+METODOS_PAGO_ES = {"efectivo": "Efectivo",
+                   "transferencia": "Transferencia",
+                   "tarjeta": "Tarjeta"}
+CLIENTE_OCASIONAL = "Cliente ocasional"
+
+
+def validar_metodo_pago(metodo):
+    if metodo not in METODOS_PAGO:
+        raise ValidationError("Método de pago no válido: use efectivo, "
+                              "transferencia o tarjeta.")
+    return metodo
+
+
+def validar_descuento(texto):
+    """Porcentaje de descuento entre 0 y 100."""
+    try:
+        pct = float(str(texto).replace(",", ".").strip() or 0)
+    except ValueError:
+        raise ValidationError("El descuento debe ser un porcentaje válido.")
+    if not (0 <= pct <= 100):
+        raise ValidationError("El descuento debe estar entre 0% y 100%.")
+    return round(pct, 2)
+
+
+def calcular_venta(items, descuento_pct):
+    """Calcula líneas, subtotal, descuento y total del carrito.
+
+    items: lista de dicts {'producto': fila, 'cantidad': int}.
+    """
+    if not items:
+        raise ValidationError("El carrito está vacío: agregue al menos un producto.")
+    lineas = []
+    subtotal = 0.0
+    for item in items:
+        cant = validar_movimiento(item["cantidad"])
+        precio = float(item["producto"]["precio_venta"])
+        sub_linea = round(precio * cant, 2)
+        lineas.append({
+            "producto_id": item["producto"]["id"],
+            "nombre": item["producto"]["nombre"],
+            "cantidad": cant,
+            "precio_unitario": precio,
+            "subtotal": sub_linea,
+        })
+        subtotal += sub_linea
+    subtotal = round(subtotal, 2)
+    if subtotal <= 0:
+        raise ValidationError("El total de la venta debe ser mayor que cero.")
+    descuento = round(subtotal * descuento_pct / 100, 2)
+    total = round(subtotal - descuento, 2)
+    return {"lineas": lineas, "subtotal": subtotal,
+            "descuento": descuento, "total": total}
+
+
+def validar_recibido(total, texto):
+    """Monto recibido en efectivo y el cambio correspondiente."""
+    try:
+        recibido = float(str(texto).replace(",", ".").strip())
+    except ValueError:
+        raise ValidationError("El monto recibido debe ser un número válido.")
+    if recibido <= 0:
+        raise ValidationError("El monto recibido debe ser mayor que cero.")
+    if recibido + 0.005 < total:
+        raise ValidationError(
+            f"El monto recibido (RD$ {recibido:,.2f}) es menor que el total "
+            f"(RD$ {total:,.2f}).")
+    return round(recibido, 2), round(recibido - total, 2)
+
+
+def confirmar_venta(cliente_id, cliente_nombre, metodo_pago,
+                    descuento_pct, items, recibido_texto=""):
+    """Valida y registra una venta completa en una sola transacción.
+
+    - cliente_id None -> se usa el nombre indicado (p. ej. 'Cliente ocasional').
+    - En efectivo se exige el monto recibido y se calcula el cambio.
+    - Descuenta el inventario y registra los movimientos de salida.
+    Devuelve la venta creada (con su factura asignada).
+    """
+    metodo_pago = validar_metodo_pago(metodo_pago)
+    descuento_pct = validar_descuento(descuento_pct)
+    nombre = cliente_nombre.strip() or CLIENTE_OCASIONAL
+    if len(nombre) > 80:
+        raise ValidationError("El nombre del cliente no puede superar los 80 caracteres.")
+    calculo = calcular_venta(items, descuento_pct)
+    if metodo_pago == "efectivo":
+        recibido, cambio = validar_recibido(calculo["total"], recibido_texto)
+    else:
+        recibido, cambio = calculo["total"], 0.0
+    datos_db = [{"producto_id": linea["producto_id"],
+                 "cantidad": linea["cantidad"]}
+                for linea in calculo["lineas"]]
+    try:
+        venta = database.crear_venta(cliente_id, nombre, metodo_pago,
+                                     calculo["subtotal"], calculo["descuento"],
+                                     calculo["total"], recibido, cambio,
+                                     datos_db)
+    except database.DatabaseError as e:
+        raise ValidationError(str(e)) from e
+    return venta
+
+
+def anular_venta(id_venta, motivo=""):
+    """Anula una venta y devuelve las unidades al inventario."""
+    try:
+        return database.anular_venta(id_venta, motivo)
+    except database.DatabaseError as e:
+        raise ValidationError(str(e)) from e
+
+
+def generar_comprobante(id_venta):
+    """Escribe el comprobante de una venta en 'reportes' y devuelve la ruta."""
+    venta = database.obtener_venta(id_venta)
+    if venta is None:
+        raise ValidationError("La venta seleccionada no existe.")
+    detalles = database.detalle_venta(id_venta)
+    empresa = database.config_obtener("empresa", "Mi Empresa")
+    ancho = 46
+    lineas = [
+        empresa.upper(),
+        "=" * ancho,
+        f"COMPROBANTE DE VENTA {venta['factura']}",
+        f"Fecha : {venta['fecha']}   Hora: {venta['hora']}",
+        f"Cliente: {venta['cliente_nombre']}",
+        f"Método: {METODOS_PAGO_ES.get(venta['metodo_pago'], venta['metodo_pago'])}",
+        "-" * ancho,
+    ]
+    if venta["anulada"]:
+        lineas.append("*** VENTA ANULADA ***")
+        if venta["motivo_anulacion"]:
+            lineas.append(f"Motivo: {venta['motivo_anulacion']}")
+    for det in detalles:
+        lineas.append(
+            f"{det['nombre'][:26]:<26} {det['cantidad']:>3} x "
+            f"RD$ {det['precio_unitario']:>9,.2f} = RD$ {det['subtotal']:>10,.2f}")
+    lineas.append("-" * ancho)
+    lineas.append(f"{'Subtotal':<{ancho - 12}}RD$ {venta['subtotal']:>10,.2f}")
+    if venta["descuento"]:
+        lineas.append(f"{'Descuento':<{ancho - 12}}RD$ {venta['descuento']:>10,.2f}")
+    lineas.append(f"{'TOTAL':<{ancho - 12}}RD$ {venta['total']:>10,.2f}")
+    if venta["metodo_pago"] == "efectivo":
+        lineas.append(f"{'Recibido':<{ancho - 12}}RD$ {venta['monto_recibido']:>10,.2f}")
+        lineas.append(f"{'Cambio':<{ancho - 12}}RD$ {venta['cambio']:>10,.2f}")
+    lineas.append("=" * ancho)
+    lineas.append("¡Gracias por su compra!")
+    ruta = _nombre_archivo(f"comprobante_{venta['factura']}", ".txt")
+    ruta.write_text("\n".join(lineas), encoding="utf-8")
+    return str(ruta)
+
+
+def imprimir_comprobante(id_venta):
+    """Genera el comprobante y lo envía a la impresora predeterminada.
+
+    'os.startfile(ruta, \"print\")' es específico de Windows; si el sistema
+    no lo soporta se lanza un error claro y el archivo queda generado.
+    """
+    import os
+    ruta = generar_comprobante(id_venta)
+    try:
+        os.startfile(ruta, "print")
+    except AttributeError:
+        raise ValidationError(
+            "Impresión no disponible en este sistema, pero el comprobante "
+            f"se generó en: {ruta}")
+    return ruta
     return "Disponible"
-    database.config_guardar("usuario", usuario)
