@@ -45,6 +45,7 @@ ICONOS_NAV = {
     "clientes": "👥",
     "pagos": "💳",
     "historial": "📜",
+    "inventario": "📦",
     "reportes": "📈",
     "configuracion": "⚙",
 }
@@ -157,6 +158,16 @@ def _color_de_estado(texto):
         return C_AMARILLO, str(texto)
     if "vencido" in t:
         return C_ROJO, str(texto)
+    if "agotado" in t:
+        return C_ROJO, str(texto)
+    if "stock bajo" in t:
+        return C_AMARILLO, str(texto)
+    if "entrada" in t:
+        return C_VERDE, str(texto)
+    if "salida" in t:
+        return C_ROJO, str(texto)
+    if "disponible" in t:
+        return C_VERDE, str(texto)
     return C_ACENTO, str(texto)
 
 
@@ -1785,6 +1796,422 @@ class PaginaConfiguracion(ctk.CTkFrame):
 
 
 # ---------------------------------------------------------- MENÚ LATERAL
+# ------------------------------------------------------------ INVENTARIO
+class FormularioProducto(VentanaModal):
+    """Alta/edición de producto con validación de campos."""
+
+    def __init__(self, master, titulo, categorias, datos=None, editar=False,
+                 guardar=None):
+        super().__init__(master, titulo)
+        self.geometry(f"470x640+{master.winfo_rootx() + 60}"
+                      f"+{master.winfo_rooty() + 40}")
+        self._guardar = guardar
+        self.campos = {}
+
+        # Categoría: combo con las existentes (texto libre admitido)
+        caja = ctk.CTkFrame(self.cuerpo, fg_color="transparent")
+        caja.pack(fill="x", pady=(8, 0))
+        ctk.CTkLabel(caja, text="Categoría", anchor="w",
+                     text_color=C_TEXTO, font=FONT_MED).pack(fill="x")
+        self.combo = ctk.CTkComboBox(caja, font=FONT, height=40,
+                                     values=categorias or ["General"])
+        _estilo_combo(self.combo)
+        if datos:
+            self.combo.set(datos.get("categoria", "General"))
+        self.combo.pack(fill="x")
+
+        descripciones = {
+            "nombre": "Nombre del producto",
+            "codigo": "Código único (no se puede repetir)",
+            "precio_compra": "Precio de compra en RD$",
+            "precio_venta": "Precio de venta en RD$ (≥ precio de compra)",
+            "cantidad": "Unidades iniciales en el almacén",
+            "stock_minimo": "Alerta cuando el stock llegue a este número",
+            "descripcion": "Detalle opcional del producto",
+        }
+        for clave, etiqueta, placeholder in [
+            ("nombre", "Nombre", "Ej. Tornillo M8"),
+            ("codigo", "Código", "Ej. TOR-008"),
+            ("precio_compra", "Precio de compra (RD$)", "Ej. 12.50"),
+            ("precio_venta", "Precio de venta (RD$)", "Ej. 18.00"),
+            ("cantidad", "Cantidad inicial", "Ej. 100"),
+            ("stock_minimo", "Stock mínimo", "Ej. 20"),
+            ("descripcion", "Descripción (opcional)",
+             "Ej. Tornillo de acero de 8 mm"),
+        ]:
+            caja_campo = ctk.CTkFrame(self.cuerpo, fg_color="transparent")
+            caja_campo.pack(fill="x", pady=(8, 0))
+            ctk.CTkLabel(caja_campo, text=etiqueta, anchor="w",
+                         text_color=C_TEXTO, font=FONT_MED).pack(fill="x")
+            ctk.CTkLabel(caja_campo, text=descripciones[clave], anchor="w",
+                         text_color=C_SUB, font=FONT_SMALL).pack(fill="x")
+            entry = ctk.CTkEntry(caja_campo, placeholder_text=placeholder,
+                                 font=FONT, height=40)
+            _estilo_entrada(entry)
+            if datos:
+                entry.insert(0, datos.get(clave, ""))
+            if editar and clave == "cantidad":
+                # La cantidad solo se mueve con movimientos registrados
+                entry.configure(state="disabled")
+                ctk.CTkLabel(caja_campo,
+                             text="La cantidad solo cambia con entradas y "
+                                  "salidas registradas.",
+                             anchor="w", text_color=C_SUB,
+                             font=FONT_SMALL).pack(fill="x")
+            entry.pack(fill="x")
+            self.campos[clave] = entry
+
+        botones = ctk.CTkFrame(self.cuerpo, fg_color="transparent")
+        botones.pack(fill="x", pady=18)
+        ctk.CTkButton(botones, text="Cancelar", fg_color=C_PANEL2,
+                      border_width=1, border_color=C_BORDE,
+                      hover_color="#2C3E5C", text_color=C_TEXTO,
+                      command=self._cancelar).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(botones, text="💾 Guardar producto", fg_color=C_ACENTO,
+                      hover_color=C_ACENTO_H,
+                      command=self._guardar_accion).pack(side="left")
+
+    def _guardar_accion(self):
+        datos = {k: e.get() for k, e in self.campos.items()}
+        datos["categoria"] = self.combo.get()
+        try:
+            datos = logic.validar_producto(
+                datos["nombre"], datos["codigo"], datos["descripcion"],
+                datos["categoria"], datos["precio_compra"],
+                datos["precio_venta"], datos["cantidad"], datos["stock_minimo"])
+        except logic.ValidationError as e:
+            self._aviso(str(e))
+            return
+        self.resultado = datos
+        if self._guardar:
+            if self._guardar(datos):  # solo se cierra si se guardó
+                self.destroy()
+        else:
+            self.destroy()
+
+
+class FormularioMovimiento(VentanaModal):
+    """Registro de una entrada o salida de mercancía de un producto."""
+
+    def __init__(self, master, titulo, producto, guardar=None):
+        super().__init__(master, titulo)
+        self._guardar = guardar
+        self.geometry(f"470x480+{master.winfo_rootx() + 60}"
+                      f"+{master.winfo_rooty() + 40}")
+
+        info = ctk.CTkFrame(self.cuerpo, fg_color=C_PANEL, corner_radius=10,
+                            border_width=1, border_color=C_BORDE)
+        info.pack(fill="x", pady=(8, 0))
+        interior = ctk.CTkFrame(info, fg_color="transparent")
+        interior.pack(fill="x", padx=14, pady=10)
+        ctk.CTkLabel(interior,
+                     text=f"{producto['nombre']}  ·  {producto['codigo']}",
+                     font=FONT_MED, text_color=C_TEXTO).pack(anchor="w")
+        ctk.CTkLabel(interior,
+                     text=f"Stock disponible: {producto['cantidad']} uds.  ·  "
+                          f"mínimo: {producto['stock_minimo']}",
+                     text_color=C_SUB, font=FONT_SMALL).pack(anchor="w")
+
+        caja = ctk.CTkFrame(self.cuerpo, fg_color="transparent")
+        caja.pack(fill="x", pady=(8, 0))
+        ctk.CTkLabel(caja, text="Tipo de movimiento", anchor="w",
+                     text_color=C_TEXTO, font=FONT_MED).pack(fill="x")
+        self.combo = ctk.CTkComboBox(caja, values=["Entrada", "Salida"],
+                                     font=FONT, height=40)
+        _estilo_combo(self.combo)
+        self.combo.pack(fill="x")
+
+        for clave, etiqueta, placeholder in [
+            ("cantidad", "Cantidad (unidades)", "Ej. 25"),
+            ("descripcion", "Motivo / referencia (opcional)",
+             "Ej. reposición del proveedor"),
+        ]:
+            caja_campo = ctk.CTkFrame(self.cuerpo, fg_color="transparent")
+            caja_campo.pack(fill="x", pady=(8, 0))
+            ctk.CTkLabel(caja_campo, text=etiqueta, anchor="w",
+                         text_color=C_TEXTO, font=FONT_MED).pack(fill="x")
+            entry = ctk.CTkEntry(caja_campo, placeholder_text=placeholder,
+                                 font=FONT, height=40)
+            _estilo_entrada(entry)
+            entry.pack(fill="x")
+            setattr(self, f"entry_{clave}", entry)
+
+        botones = ctk.CTkFrame(self.cuerpo, fg_color="transparent")
+        botones.pack(fill="x", pady=18)
+        ctk.CTkButton(botones, text="Cancelar", fg_color=C_PANEL2,
+                      border_width=1, border_color=C_BORDE,
+                      hover_color="#2C3E5C", text_color=C_TEXTO,
+                      command=self._cancelar).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(botones, text="💾 Registrar movimiento",
+                      fg_color=C_ACENTO, hover_color=C_ACENTO_H,
+                      command=self._guardar_accion).pack(side="left")
+
+    def _guardar_accion(self):
+        datos = {
+            "tipo": self.combo.get(),
+            "cantidad": getattr(self, "entry_cantidad").get(),
+            "descripcion": getattr(self, "entry_descripcion").get(),
+        }
+        try:
+            datos["cantidad"] = logic.validar_movimiento(datos["cantidad"])
+        except logic.ValidationError as e:
+            self._aviso(str(e))
+            return
+        self.resultado = datos
+        if self._guardar:
+            if self._guardar(datos):  # solo se cierra si se guardó
+                self.destroy()
+        else:
+            self.destroy()
+
+
+class PaginaInventario(ctk.CTkFrame):
+    """Gestión de inventario: productos, entradas/salidas y alertas de stock.
+    Todas las operaciones se guardan en SQLite a través de logic.py."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+
+        cabecera = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                border_width=1, border_color=C_BORDE)
+        cabecera.pack(fill="x", padx=16, pady=(14, 10))
+        interior = ctk.CTkFrame(cabecera, fg_color="transparent")
+        interior.pack(side="left", padx=18, pady=12)
+        ctk.CTkLabel(interior, text="Inventario", font=FONT_TITULO,
+                     text_color=C_TEXTO).pack(anchor="w")
+        ctk.CTkLabel(interior, text="Productos, entradas y salidas con control de stock",
+                     text_color=C_SUB, font=FONT_SMALL).pack(anchor="w")
+
+        controles = ctk.CTkFrame(cabecera, fg_color="transparent")
+        controles.pack(side="right", padx=14, pady=12)
+        fila = ctk.CTkFrame(controles, fg_color="transparent")
+        fila.pack()
+        self.combo_categoria = ctk.CTkComboBox(fila, font=FONT, height=36,
+                                               values=["Todas"])
+        _estilo_combo(self.combo_categoria)
+        self.combo_categoria.set("Todas")
+        self.combo_categoria.pack(side="left", padx=(0, 8))
+        self.combo_categoria.bind("<<ComboEvent>>", lambda e: self.refrescar())
+        self.busqueda = ctk.CTkEntry(fila, font=FONT, width=230, height=36,
+                                     placeholder_text="🔍  Buscar por nombre o código...")
+        _estilo_entrada(self.busqueda)
+        self.busqueda.pack(side="left", padx=(0, 8))
+        self.busqueda.bind("<KeyRelease>", lambda e: self.refrescar())
+        self.btn_entrada = BotonAccion(fila, "Entrada", icono="⬆",
+                                       fg_color="#1E4D2B", hover_color="#26603A",
+                                       texto_color="#3FB950", altura=36,
+                                       comando=lambda: self._movimiento("entrada"))
+        self.btn_entrada.pack(side="left", padx=(0, 6))
+        self.btn_salida = BotonAccion(fila, "Salida", icono="⬇",
+                                      fg_color="#4A2026", hover_color="#5C2B32",
+                                      texto_color="#F16A63", altura=36,
+                                      comando=lambda: self._movimiento("salida"))
+        self.btn_salida.pack(side="left", padx=(0, 6))
+        self.btn_nuevo = BotonAccion(fila, "Nuevo producto", icono="＋",
+                                     fg_color=C_ACENTO, hover_color=C_ACENTO_H,
+                                     texto_color="#FFFFFF", altura=36,
+                                     comando=self.nuevo)
+        self.btn_nuevo.pack(side="left")
+        self.lbl_contador = ctk.CTkLabel(controles, text="", font=FONT_SMALL,
+                                         text_color=C_SUB)
+        self.lbl_contador.pack()
+
+        # KPIs del inventario (datos reales de SQLite)
+        kpis = ctk.CTkFrame(self, fg_color="transparent")
+        kpis.pack(fill="x", padx=16, pady=(0, 8))
+        self.kpis = {}
+        for clave, titulo, icono in [
+            ("productos", "Productos", "📦"),
+            ("unidades", "Unidades disponibles", "🗃"),
+            ("agotados", "Agotados", "⛔"),
+            ("bajos", "Stock bajo", "⚠"),
+        ]:
+            caja = ctk.CTkFrame(kpis, fg_color=C_PANEL, corner_radius=10,
+                                border_width=1, border_color=C_BORDE)
+            caja.pack(side="left", expand=True, fill="x", padx=(0, 8))
+            interior_caja = ctk.CTkFrame(caja, fg_color="transparent")
+            interior_caja.pack(fill="x", padx=12, pady=8)
+            ctk.CTkLabel(interior_caja, text=f"{icono}  {titulo}",
+                         font=FONT_MED, text_color=C_SUB).pack(anchor="w")
+            valor = ctk.CTkLabel(interior_caja, text="0",
+                                 font=("Segoe UI", 20, "bold"),
+                                 text_color=C_TEXTO)
+            valor.pack(anchor="w")
+            self.kpis[clave] = valor
+
+        # Banner de alertas de stock
+        self.alerta = ctk.CTkLabel(self, text="", font=FONT_MED)
+        self.alerta.pack(fill="x", padx=16, pady=(0, 6))
+
+        # Tabla de productos
+        self.tabla = TablaProfesional(self,
+                                      columnas=["Nombre", "Código", "Categoría",
+                                                "P. compra", "P. venta",
+                                                "Stock", "Estado"],
+                                      anchos=[2.2, 1.1, 1.2, 1.1, 1.1, 0.7, 1.0],
+                                      badge_col=6, acciones=True)
+        self.tabla.pack(fill="both", expand=True, padx=16, pady=(4, 6))
+        self.tabla.conectar_acciones(self.editar_id, self.eliminar_id)
+
+        # Historial de movimientos recientes
+        movs_caja = ctk.CTkFrame(self, fg_color="transparent")
+        movs_caja.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        ctk.CTkLabel(movs_caja, text="Movimientos recientes", font=FONT_MED,
+                     text_color=C_TEXTO).pack(anchor="w", pady=(0, 4))
+        self.tabla_movs = TablaProfesional(movs_caja,
+                                           columnas=["Fecha", "Producto",
+                                                     "Tipo", "Cantidad",
+                                                     "Detalle"],
+                                           anchos=[1.1, 2.2, 1.0, 0.7, 2.6],
+                                           badge_col=2)
+        self.tabla_movs.pack(fill="both", expand=True)
+        self.refrescar()
+
+
+    def refrescar(self):
+        """Recarga productos (con filtro y búsqueda), KPIs, alertas e historial."""
+        categoria = self.combo_categoria.get()
+        if categoria in ("Todas", ""):
+            categoria = None
+        productos = database.listar_productos(categoria=categoria,
+                                              query=self.busqueda.get())
+        filas = [(r["id"], [r["nombre"], r["codigo"], r["categoria"],
+                            fmt_dinero(r["precio_compra"]),
+                            fmt_dinero(r["precio_venta"]),
+                            str(r["cantidad"]), logic.estado_inventario(r)])
+                 for r in productos]
+        self.tabla.cargar(filas)
+        self.lbl_contador.configure(text=f"{len(filas)} producto(s)")
+
+        resumen = database.resumen_inventario()
+        self.kpis["productos"].configure(text=str(resumen["n_productos"]))
+        self.kpis["unidades"].configure(text=str(resumen["n_unidades"]))
+        self.kpis["agotados"].configure(text=str(resumen["n_agotados"]))
+        self.kpis["bajos"].configure(text=str(resumen["n_bajos"]))
+
+        criticos = [r["nombre"] for r in database.listar_productos()
+                    if r["cantidad"] == 0
+                    or (r["cantidad"] > 0 and r["cantidad"] <= r["stock_minimo"])]
+        if resumen["n_agotados"] or resumen["n_bajos"]:
+            lista = ", ".join(criticos[:6])
+            mas = f" y {len(criticos) - 6} más" if len(criticos) > 6 else ""
+            self.alerta.configure(
+                text=f"⚠  Stock crítico: {resumen['n_agotados']} agotado(s), "
+                     f"{resumen['n_bajos']} bajo mínimo — {lista}{mas}",
+                text_color=C_AMARILLO)
+        else:
+            self.alerta.configure(text="✔  Sin alertas de stock",
+                                  text_color=C_VERDE)
+
+        movs = [(m["id"], [m["fecha"], m["nombre"],
+                           "Entrada" if m["tipo"] == "entrada" else "Salida",
+                           str(m["cantidad"]), m["descripcion"] or "—"])
+                for m in database.listar_movimientos(limite=10)]
+        self.tabla_movs.cargar(movs)
+        self.app.actualizar_todo()
+
+    def nuevo(self):
+        def guardar(datos):
+            try:
+                logic.registrar_producto(datos["nombre"], datos["codigo"],
+                                         datos["descripcion"], datos["categoria"],
+                                         datos["precio_compra"], datos["precio_venta"],
+                                         datos["cantidad"], datos["stock_minimo"])
+            except (logic.ValidationError, database.DatabaseError) as e:
+                messagebox.showerror("Error al registrar", str(e),
+                                     parent=self.winfo_toplevel())
+                return False
+            self.refrescar()
+            messagebox.showinfo("Éxito",
+                                f"Producto '{datos['nombre']}' registrado correctamente.",
+                                parent=self.winfo_toplevel())
+            return True
+        FormularioProducto(self.winfo_toplevel(), "Nuevo producto",
+                           categorias=database.listar_categorias(),
+                           guardar=guardar)
+
+    def editar_id(self, id_producto):
+        producto = database.obtener_producto(id_producto)
+        if producto is None:
+            return
+
+        def guardar(datos):
+            try:
+                logic.actualizar_producto(id_producto, datos["nombre"],
+                                          datos["codigo"], datos["descripcion"],
+                                          datos["categoria"], datos["precio_compra"],
+                                          datos["precio_venta"], datos["stock_minimo"])
+            except (logic.ValidationError, database.DatabaseError) as e:
+                messagebox.showerror("Error al actualizar", str(e),
+                                     parent=self.winfo_toplevel())
+                return False
+            self.refrescar()
+            messagebox.showinfo("Éxito", "Producto actualizado correctamente.",
+                                parent=self.winfo_toplevel())
+            return True
+        FormularioProducto(self.winfo_toplevel(), f"Editar · {producto['nombre']}",
+                           categorias=database.listar_categorias(),
+                           datos=dict(producto), editar=True, guardar=guardar)
+
+    def eliminar_id(self, id_producto):
+        producto = database.obtener_producto(id_producto)
+        if producto is None:
+            return
+        if not messagebox.askyesno(
+                "Eliminar producto",
+                f"¿Eliminar '{producto['nombre']}' ({producto['codigo']})?\n\n"
+                "Se eliminarán también todos sus movimientos de inventario.",
+                parent=self.winfo_toplevel()):
+            return
+        try:
+            logic.eliminar_producto(id_producto)
+        except (logic.ValidationError, database.DatabaseError) as e:
+            messagebox.showerror("Error", str(e), parent=self.winfo_toplevel())
+            return
+        self.refrescar()
+        messagebox.showinfo("Éxito", "Producto eliminado.",
+                            parent=self.winfo_toplevel())
+
+    def _movimiento(self, tipo):
+        """Abre el formulario de entrada/salida para el producto seleccionado."""
+        id_sel = self.tabla.seleccion()
+        if id_sel is None:
+            messagebox.showinfo("Selección requerida",
+                                "Haz clic en la fila del producto antes de "
+                                "registrar el movimiento.",
+                                parent=self.winfo_toplevel())
+            return
+        producto = database.obtener_producto(id_sel)
+        if producto is None:
+            return
+
+        def guardar(datos):
+            try:
+                if tipo == "entrada":
+                    logic.registrar_entrada(id_sel, producto["nombre"],
+                                            datos["cantidad"], datos["descripcion"])
+                else:
+                    logic.registrar_salida(id_sel, producto["nombre"],
+                                           datos["cantidad"], datos["descripcion"])
+            except (logic.ValidationError, database.DatabaseError) as e:
+                messagebox.showerror("Error al registrar", str(e),
+                                     parent=self.winfo_toplevel())
+                return False
+            self.refrescar()
+            messagebox.showinfo(
+                "Éxito",
+                f"{tipo.capitalize()} de {datos['cantidad']} uds. registrada.\n\n"
+                f"Stock actual de '{producto['nombre']}': "
+                f"{database.obtener_producto(id_sel)['cantidad']} uds.",
+                parent=self.winfo_toplevel())
+            return True
+        titulo = "Entrada de mercancía" if tipo == "entrada" else "Salida de mercancía"
+        FormularioMovimiento(self.winfo_toplevel(),
+                             f"{titulo} · {producto['nombre']}",
+                             producto, guardar=guardar)
+
+
 class Sidebar(ctk.CTkFrame):
     """Barra lateral fija: logotipo, perfil del usuario, estado y navegación."""
 
@@ -1877,6 +2304,7 @@ class Sidebar(ctk.CTkFrame):
             ("clientes", "Clientes"),
             ("pagos", "Pagos"),
             ("historial", "Historial de pagos"),
+            ("inventario", "Inventario"),
             ("reportes", "Reportes"),
             ("configuracion", "Configuración"),
         ]
@@ -2040,6 +2468,7 @@ class App(ctk.CTk):
         self.paginas["clientes"] = PaginaClientes(self.contenido, self)
         self.paginas["pagos"] = PaginaPagos(self.contenido, self)
         self.paginas["historial"] = PaginaHistorial(self.contenido, self)
+        self.paginas["inventario"] = PaginaInventario(self.contenido, self)
         self.paginas["reportes"] = PaginaReportes(self.contenido, self)
         self.paginas["configuracion"] = PaginaConfiguracion(self.contenido, self)
 
@@ -2058,6 +2487,8 @@ class App(ctk.CTk):
             self.paginas["pagos"].refrescar()
         elif destino == "historial":
             self.paginas["historial"].refrescar()
+        elif destino == "inventario":
+            self.paginas["inventario"].refrescar()
         elif destino == "reportes":
             self.paginas["reportes"].refrescar()
         # Configuración se recarga al entrar (identidad puede haber cambiado)

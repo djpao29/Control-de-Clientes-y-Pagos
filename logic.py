@@ -430,4 +430,156 @@ def guardar_identidad(empresa, usuario):
     if len(usuario) > 40:
         raise ValidationError("El usuario no puede superar los 40 caracteres.")
     database.config_guardar("empresa", empresa)
+# ------------------------------------------------------------ INVENTARIO
+def _numero_positivo(texto, campo):
+    """Convierte texto a float positivo; error claro si no lo es."""
+    try:
+        valor = float(str(texto).replace(",", ".").strip())
+    except ValueError:
+        raise ValidationError(f"{campo}: introduce un número válido.")
+    if valor <= 0:
+        raise ValidationError(f"{campo}: debe ser mayor que cero.")
+    return valor
+
+
+def _entero_valido(texto, campo, minimo=0):
+    """Convierte texto a entero con mínimo permitido."""
+    try:
+        valor = int(str(texto).strip())
+    except ValueError:
+        raise ValidationError(f"{campo}: introduce un número entero válido.")
+    if valor < minimo:
+        raise ValidationError(f"{campo}: debe ser al menos {minimo}.")
+    return valor
+
+
+def validar_producto(nombre, codigo, descripcion, categoria,
+                     precio_compra, precio_venta, cantidad, stock_minimo):
+    """Valida todos los datos de un producto y devuelve un dict limpio.
+
+    Las reglas de negocio (precios coherentes, cantidades enteras y
+    códigos únicos) se aplican aquí; el código único lo verifica además
+    la base de datos (columna UNIQUE)."""
+    nombre = nombre.strip()
+    if len(nombre) < 2:
+        raise ValidationError("El nombre del producto debe tener al menos 2 caracteres.")
+    if len(nombre) > 80:
+        raise ValidationError("El nombre del producto no puede superar los 80 caracteres.")
+    codigo = codigo.strip()
+    if not codigo:
+        raise ValidationError("El código del producto no puede estar vacío.")
+    if len(codigo) > 30:
+        raise ValidationError("El código no puede superar los 30 caracteres.")
+    categoria = categoria.strip() or "General"
+    if len(categoria) > 40:
+        raise ValidationError("La categoría no puede superar los 40 caracteres.")
+    p_compra = _numero_positivo(precio_compra, "El precio de compra")
+    p_venta = _numero_positivo(precio_venta, "El precio de venta")
+    if p_venta < p_compra:
+        raise ValidationError("El precio de venta no puede ser menor que el precio de compra.")
+    cant = _entero_valido(cantidad, "La cantidad inicial", minimo=0)
+    minimo = _entero_valido(stock_minimo, "El stock mínimo", minimo=0)
+    return {
+        "nombre": nombre,
+        "codigo": codigo,
+        "descripcion": descripcion.strip(),
+        "categoria": categoria,
+        "precio_compra": p_compra,
+        "precio_venta": p_venta,
+        "cantidad": cant,
+        "stock_minimo": minimo,
+    }
+
+
+def validar_movimiento(cantidad):
+    """Valida la cantidad de un movimiento de inventario."""
+    try:
+        valor = int(str(cantidad).strip())
+    except ValueError:
+        raise ValidationError("La cantidad debe ser un número entero.")
+    if valor <= 0:
+        raise ValidationError("La cantidad debe ser mayor que cero.")
+    return valor
+
+
+def registrar_producto(nombre, codigo, descripcion, categoria,
+                       precio_compra, precio_venta, cantidad, stock_minimo):
+    """Valida y crea un producto. Si el código ya existe, el error se
+    traduce a un mensaje claro del usuario."""
+    datos = validar_producto(nombre, codigo, descripcion, categoria,
+                             precio_compra, precio_venta, cantidad, stock_minimo)
+    try:
+        return database.crear_producto(**datos)
+    except database.DuplicateError as e:
+        raise ValidationError(str(e)) from e
+
+
+def actualizar_producto(id_producto, nombre, codigo, descripcion, categoria,
+                        precio_compra, precio_venta, stock_minimo):
+    """Valida y actualiza un producto (la cantidad no se toca aquí)."""
+    datos = validar_producto(nombre, codigo, descripcion, categoria,
+                             precio_compra, precio_venta, 0, stock_minimo)
+    try:
+        return database.actualizar_producto(id_producto, **{
+            k: datos[k] for k in ("nombre", "codigo", "descripcion",
+                                  "categoria", "precio_compra", "precio_venta")
+        }, stock_minimo=datos["stock_minimo"])
+    except database.DuplicateError as e:
+        raise ValidationError(str(e)) from e
+
+
+def registrar_entrada(id_producto, nombre, cantidad, descripcion=""):
+    """Valida y registra una entrada; suma las existencias automáticamente."""
+    n_cant = validar_movimiento(cantidad)
+    producto = database.obtener_producto(id_producto)
+    if producto is None:
+        raise ValidationError("El producto seleccionado no existe.")
+    try:
+        return database.registrar_entrada(
+            id_producto, n_cant,
+            f"{nombre}: entrada de {n_cant} uds." +
+            (f" ({descripcion.strip()})" if descripcion.strip() else ""))
+    except database.DatabaseError as e:
+        raise ValidationError(str(e)) from e
+
+
+def registrar_salida(id_producto, nombre, cantidad, descripcion=""):
+    """Valida y registra una salida; resta existencias automáticamente.
+    Impide salidas mayores a lo disponible."""
+    n_cant = validar_movimiento(cantidad)
+    producto = database.obtener_producto(id_producto)
+    if producto is None:
+        raise ValidationError("El producto seleccionado no existe.")
+    if n_cant > producto["cantidad"]:
+        raise ValidationError(
+            f"No hay suficiente stock de '{producto['nombre']}': "
+            f"hay {producto['cantidad']} disponibles y se piden {n_cant}.")
+    try:
+        return database.registrar_salida(
+            id_producto, n_cant,
+            f"{nombre}: salida de {n_cant} uds." +
+            (f" ({descripcion.strip()})" if descripcion.strip() else ""))
+    except database.DatabaseError as e:
+        raise ValidationError(str(e)) from e
+
+
+def eliminar_producto(id_producto):
+    """Elimina un producto y su historial de movimientos (con la
+    confirmación ya hecha desde la interfaz)."""
+    producto = database.obtener_producto(id_producto)
+    if producto is None:
+        raise ValidationError("El producto seleccionado no existe.")
+    try:
+        database.eliminar_producto(id_producto)
+    except database.DatabaseError as e:
+        raise ValidationError(str(e)) from e
+
+
+def estado_inventario(producto):
+    """Clifica el stock de un producto para los badges de la tabla."""
+    if producto["cantidad"] == 0:
+        return "Agotado"
+    if producto["cantidad"] <= producto["stock_minimo"]:
+        return "Stock bajo"
+    return "Disponible"
     database.config_guardar("usuario", usuario)
