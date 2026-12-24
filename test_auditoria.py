@@ -1,0 +1,248 @@
+'''AUDITORÍA COMPLETA sobre una base de datos de prueba (datos reales).
+
+Cubre: CRUD de clientes/pagos/productos/movimientos, validaciones y
+duplicados, cálculos POS (subtotal, descuento, impuesto, cambio),
+integración ventas<->stock<->caja<->CxC, anulación con reversión completa,
+informes y exportaciones, persistencia e integridad referencial final.
+Imprime AUDITORIA-OK al final si todo pasa.
+'''
+import datetime
+import os
+import pathlib
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, r'c:\Users\PC\Desktop\CONTROL DE CLIENTES Y PAGOS')
+import database
+import logic
+
+TMP = pathlib.Path(os.path.join(tempfile.gettempdir(), 'auditoria_01.db'))
+if TMP.exists():
+    TMP.unlink()
+database.DB_PATH = TMP
+CARPETA_EXPORT = pathlib.Path(os.path.join(tempfile.gettempdir(), 'auditoria_reportes'))
+CARPETA_EXPORT.mkdir(exist_ok=True)
+logic._carpeta_reportes = lambda: CARPETA_EXPORT
+
+database.inicializar_bd()
+print('== 1. Esquema e inicialización ==')
+tablas = {r[0] for r in database.conectar().execute(
+    "SELECT name FROM sqlite_master WHERE type='table'")}
+assert {'clientes', 'pagos', 'productos', 'movimientos_inventario',
+        'ventas', 'venta_detalles', 'caja', 'configuracion'} <= tablas
+print('tablas OK:', sorted(tablas))
+
+print('== 2. Clientes: alta, edición, búsqueda, duplicados ==')
+logic.registrar_cliente('Juan Pérez', '8095551234', 'Calle 1 #2')
+logic.registrar_cliente('María Gómez', '', 'Avenida 3')
+cli_juan = database.buscar_clientes('Juan')[0]
+cli_maria = database.buscar_clientes('Gómez')[0]
+assert cli_maria['telefono'] is None
+try:
+    logic.registrar_cliente('Juan Pérez', '8091112222', 'Otra calle')
+    raise AssertionError('duplicado de nombre no rechazado')
+except logic.ValidationError:
+    pass
+try:
+    logic.registrar_cliente('Pedro Ruiz', '8095551234', 'Calle 9')
+    raise AssertionError('duplicado de teléfono no rechazado')
+except logic.ValidationError:
+    pass
+try:
+    logic.registrar_cliente('Juan', '12345', 'x')
+    raise AssertionError('validaciones de longitud no rechazadas')
+except logic.ValidationError:
+    pass
+logic.actualizar_cliente(cli_juan['id'], 'Juan Pérez R.', '8095551234',
+                         'Calle 1 #2, Santo Domingo')
+assert database.obtener_cliente(cli_juan['id'])['nombre'] == 'Juan Pérez R.'
+assert len(database.buscar_clientes('8095')) == 1
+assert len(database.listar_clientes()) == 2
+print('clientes OK')
+
+print('== 3. Pagos: alta, caja sincronizada, estados, vencidos ==')
+logic.registrar_pago(cli_maria['id'], 1500, datetime.date.today().isoformat(),
+                     'Quincena')
+pagos = database.listar_pagos(id_cliente=cli_maria['id'])
+assert len(pagos) == 1 and pagos[0]['estado'] == 'pagado'
+assert database.resumen_caja()['total'] == 1500.0
+fecha_vieja = (datetime.date.today() - datetime.timedelta(days=10)).isoformat()
+logic.registrar_pago(cli_juan['id'], 300, fecha_vieja, 'Anticipo atrasado',
+                     estado='pendiente')
+pend = database.pendientes_listado()[0]
+assert logic.estado_real(pend) == 'vencido'
+assert len(database.listar_pagos(estado='vencido')) == 1
+logic.actualizar_pago(pend['id'], 300, fecha_vieja, 'Anticipo atrasado',
+                      estado='pagado')
+assert len(database.listar_pagos(estado='vencido')) == 0
+assert database.resumen_caja()['total'] == 1800.0
+logic.eliminar_pago(pagos[0]['id'])
+assert database.resumen_caja()['total'] == 300.0
+assert database.listar_pagos(id_cliente=cli_maria['id']) == []
+print('pagos y caja de pagos OK')
+
+print('== 4. Inventario: productos, entradas/salidas, validaciones ==')
+logic.registrar_producto('Tornillo M8', 'TOR-008', 'Acero 8mm',
+                         'Ferretería', 12.5, 18.0, 100, 20)
+logic.registrar_producto('Alambre 12\"', 'ALB-012', 'Cobre',
+                         'Ferretería', 20.0, 40.0, 5, 2)
+p1 = database.buscar_producto_por_codigo('tor-008')
+assert p1 is not None and p1['nombre'] == 'Tornillo M8'
+try:
+    logic.registrar_producto('Otro', 'TOR-008', '', 'X', 1, 2, 0, 0)
+    raise AssertionError('código duplicado no rechazado')
+except logic.ValidationError:
+    pass
+try:
+    logic.validar_producto('X', 'X1', '', 'C', 10, 5, 0, 0)
+    raise AssertionError('precios incoherentes no rechazados')
+except logic.ValidationError:
+    pass
+assert logic.estado_inventario(p1) == 'Disponible'
+logic.registrar_entrada(p1['id'], 'Tornillo M8', 25, 'reposición')
+assert database.obtener_producto(p1['id'])['cantidad'] == 125
+logic.registrar_salida(p1['id'], 'Tornillo M8', 5)
+assert database.obtener_producto(p1['id'])['cantidad'] == 120
+try:
+    logic.registrar_salida(p1['id'], 'Tornillo M8', 9999)
+    raise AssertionError('salida mayor al stock no bloqueada')
+except logic.ValidationError:
+    pass
+movs = database.listar_movimientos(producto_id=p1['id'])
+assert len(movs) == 2 and movs[0]['tipo'] == 'salida'
+p2 = database.buscar_producto_por_codigo('ALB-012')
+logic.registrar_salida(p2['id'], 'Alambre 12\"', 4)
+assert logic.estado_inventario(database.obtener_producto(p2['id'])) == 'Stock bajo'
+r = database.resumen_inventario()
+assert r['n_productos'] == 2 and r['n_unidades'] == 121
+print('inventario OK')
+
+print('== 5. Ventas POS: cálculos, stock, caja, factura correlativa ==')
+database.config_guardar('impuesto_pct', '18')
+items = [{'producto': database.obtener_producto(p1['id']), 'cantidad': 3},
+         {'producto': database.obtener_producto(p2['id']), 'cantidad': 1}]
+c = logic.calcular_venta(items, 10, 18)
+assert c['subtotal'] == 94.0
+assert c['descuento'] == 9.4
+assert c['impuesto'] == 15.23 and c['total'] == 99.83
+v1 = logic.confirmar_venta(None, 'Cliente ocasional', 'efectivo', 10, items, '105')
+assert round(v1['cambio'], 2) == 5.17 and v1['monto_recibido'] == 105.0
+assert v1['factura'].startswith('F-') and v1['factura'].endswith('0001')
+assert database.obtener_producto(p1['id'])['cantidad'] == 117
+assert database.obtener_producto(p2['id'])['cantidad'] == 0
+assert database.resumen_inventario()['n_agotados'] == 1
+assert database.resumen_caja()['total'] == 405.0
+assert database.resumen_caja()['por_metodo']['efectivo'] == 405.0  # 300 pago + 105 venta
+antes = dict(database.obtener_producto(p1['id']))
+try:
+    logic.confirmar_venta(None, 'Cliente ocasional', 'efectivo', 0,
+                          [{'producto': antes, 'cantidad': 99999}], '999999')
+    raise AssertionError('venta con stock insuficiente no bloqueada')
+except logic.ValidationError:
+    pass
+assert len(database.listar_ventas()) == 1
+print('ventas POS OK')
+
+print('== 6. Venta a crédito: cuenta por cobrar y bloqueos ==')
+items2 = [{'producto': database.obtener_producto(p1['id']), 'cantidad': 2}]
+v2 = logic.confirmar_venta(cli_juan['id'], 'Juan Pérez R.', 'efectivo', 0,
+                           items2, '20')
+assert round(v2['total'], 2) == 42.48
+assert v2['monto_recibido'] == 20.0 and v2['cambio'] == 0.0
+cxc = database.pendientes_listado()
+assert len(cxc) == 1
+assert cxc[0]['concepto'] == 'Venta ' + v2['factura'] + ' (pago parcial)'
+assert round(cxc[0]['monto'], 2) == 22.48
+assert database.resumen_caja()['total'] == 425.0
+try:
+    logic.confirmar_venta(None, 'Cliente ocasional', 'efectivo', 0, items2, '1')
+    raise AssertionError('parcial sin cliente no bloqueado')
+except logic.ValidationError:
+    pass
+logic.registrar_entrada(p2['id'], 'Alambre 12\"', 3, 'reposición')
+items3 = [{'producto': database.obtener_producto(p2['id']), 'cantidad': 2}]
+v3 = logic.confirmar_venta(cli_maria['id'], 'María Gómez', 'transferencia',
+                           0, items3, '')
+assert round(v3['total'], 2) == 94.4 and v3['monto_recibido'] == 94.4
+assert database.obtener_producto(p2['id'])['cantidad'] == 1
+assert len(database.pendientes_listado()) == 1
+print('crédito OK (parcial con CxC)')
+
+print('== 7. Anulación: stock, caja y CxC revertidos ==')
+logic.anular_venta(v2['id'], motivo='cliente devolvió')
+assert database.obtener_venta(v2['id'])['anulada'] == 1
+assert database.obtener_producto(p1['id'])['cantidad'] == 117
+assert len(database.pendientes_listado()) == 0
+assert database.resumen_caja()['total'] == 499.4  # 300+105+94.4-20
+assert len(database.listar_movimientos(producto_id=p1['id'],
+                                       tipo='entrada')) == 2
+try:
+    logic.anular_venta(v2['id'])
+    raise AssertionError('doble anulación no bloqueada')
+except logic.ValidationError:
+    pass
+assert database.resumen_ventas()['n_ventas'] == 2
+print('anulación OK')
+
+print('== 8. Filtros de ventas y método de pago ==')
+v4 = logic.confirmar_venta(cli_juan['id'], 'Juan Pérez R.', 'tarjeta', 0,
+                           [{'producto': database.obtener_producto(p1['id']),
+                             'cantidad': 1}], '')
+assert v4['metodo_pago'] == 'tarjeta' and round(v4['total'], 2) == 21.24
+assert len(database.listar_ventas(metodo='tarjeta')) == 1
+assert len(database.listar_ventas(query='Juan')) == 2
+assert len(database.listar_ventas(query='Tornillo')) == 3  # v1, v2 (anulada) y v4
+assert len(database.listar_ventas(solo_activas=True)) == 3
+assert len(database.detalle_venta(v4['id'])) == 1
+assert round(database.resumen_caja()['por_metodo']['tarjeta'], 2) == 21.24
+print('filtros de ventas OK')
+
+print('== 9. Informes y exportaciones ==')
+informe = logic.generar_informe()
+assert informe['resumen']['total_clientes'] == 2
+ruta_csv = logic.exportar_informe_csv(informe)
+ruta_txt = logic.exportar_informe_txt(informe)
+ruta_cli = logic.exportar_clientes_csv()
+ruta_his = logic.exportar_historial_csv()
+ruta_comp = logic.generar_comprobante(v1['id'])
+assert os.path.exists(ruta_csv) and os.path.exists(ruta_txt)
+assert os.path.exists(ruta_cli) and os.path.exists(ruta_his)
+assert os.path.exists(ruta_comp)
+assert 'INFORME DE CLIENTES Y PAGOS' in pathlib.Path(ruta_txt).read_text(encoding='utf-8')
+print('informes y exportaciones OK')
+
+print('== 10. Configuración e identidad ==')
+logic.guardar_identidad('Ferretería del Norte', 'Ana')
+assert logic.obtener_identidad()['empresa'] == 'Ferretería del Norte'
+assert logic.obtener_impuesto_pct() == 18.0
+print('configuración OK')
+
+print('== 11. Persistencia y respaldo ==')
+assert len(database.listar_clientes()) == 2
+assert len(database.listar_ventas()) == 4
+assert len(database.listar_movimientos()) == 10
+assert database.resumen_actual()['total_clientes'] == 2
+shutil.copy2(database.DB_PATH, pathlib.Path(CARPETA_EXPORT) / 'respaldo.db')
+assert (pathlib.Path(CARPETA_EXPORT) / 'respaldo.db').exists()
+print('persistencia OK')
+
+print('== 12. Integridad final: sin huérfanos ni duplicados ==')
+conn = database.conectar()
+assert conn.execute('SELECT COUNT(*) FROM venta_detalles d LEFT JOIN '
+                    'ventas v ON v.id = d.venta_id WHERE v.id IS NULL').fetchone()[0] == 0
+assert conn.execute('SELECT COUNT(*) FROM caja c LEFT JOIN ventas v ON '
+                    "v.id = c.venta_id WHERE c.origen = 'venta' "
+                    'AND c.venta_id IS NOT NULL AND v.id IS NULL').fetchone()[0] == 0
+assert conn.execute('SELECT COUNT(*) FROM pagos p LEFT JOIN clientes c '
+                    'ON c.id = p.cliente_id WHERE c.id IS NULL').fetchone()[0] == 0
+assert conn.execute('SELECT COUNT(*) FROM movimientos_inventario m LEFT JOIN '
+                    'productos p ON p.id = m.producto_id '
+                    'WHERE p.id IS NULL').fetchone()[0] == 0
+assert conn.execute('SELECT factura FROM ventas GROUP BY factura '
+                    'HAVING COUNT(*) > 1').fetchall() == []
+assert round(database.resumen_caja()['total'], 2) == 520.64
+conn.close()
+print('integridad OK')
+
+print('AUDITORIA-OK')
