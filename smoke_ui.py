@@ -1,11 +1,10 @@
-import sys
+import sys, os, tempfile, pathlib
 sys.path.insert(0, r"c:\Users\PC\Desktop\CONTROL DE CLIENTES Y PAGOS")
 import database
-database.inicializar_bd()  # aplica la migración aditiva a la BD real
 import ui
-
-# Verificar la migración de la columna 'impuesto'
 import sqlite3
+
+# Verificar la migración en la BD real (ya aplicada, solo lectura)
 conn = sqlite3.connect(database.DB_PATH)
 cols = {r[1] for r in conn.execute("PRAGMA table_info(ventas)")}
 tablas = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -14,10 +13,78 @@ assert "impuesto" in cols, cols
 assert "caja" in tablas, tablas
 print("migración OK:", sorted(cols))
 
+# Funcional sobre una BD temporal (no contaminar la real)
+tmp = os.path.join(tempfile.gettempdir(), "smoke_ui_01.db")
+if os.path.exists(tmp):
+    os.remove(tmp)
+database.DB_PATH = pathlib.Path(tmp)
+database.inicializar_bd()
+database.crear_producto("Prueba Modal", "PM-001", "x", "General",
+                        10.0, 20.0, 5, 1)
 app = ui.App()
 for destino in ["dashboard", "clientes", "pagos", "historial", "inventario",
                 "pos", "ventas", "caja", "reportes", "configuracion"]:
     app.mostrar(destino)
     app.update()
 print("UI-OK")
+
+# ------- Los formularios modales deben mostrar sus botones sin cortarse
+ventana_principal = app.winfo_toplevel()
+ventana_principal.update()
+
+# Formulario de producto: alto suficiente y guardar funcional
+form = ui.FormularioProducto(ventana_principal, "Nuevo producto",
+                             ["General"], guardar=lambda d: True)
+ventana_principal.update()
+form.update()
+ventana_principal.update_idletasks()
+form.update_idletasks()
+# La geometría declarada debe contener el pie de botones (content ~790 px)
+geo = form.geometry()  # "470x800+x+y"
+alto = int(geo.split("+")[0].split("x")[1])
+print("geometría ventana producto:", geo)
+assert alto >= 780, alto
+
+# El botón de guardar existe en el árbol y es visible al final del cuerpo
+def _descendientes(widget):
+    yield widget
+    for hijo in widget.winfo_children():
+        yield from _descendientes(hijo)
+
+def _texto(widget):
+    try:
+        return str(widget.cget("text"))
+    except Exception:
+        return ""
+
+boton_guardar = [w for w in _descendientes(form) if "Guardar" in _texto(w)]
+assert boton_guardar, "no se encontró el botón Guardar producto"
+print("botón Guardar producto presente:", _texto(boton_guardar[0]))
+
+form.campos["nombre"].insert(0, "Tornillo Prueba")
+form.campos["codigo"].insert(0, "TOR-PRB")
+form.campos["precio_compra"].insert(0, "10")
+form.campos["precio_venta"].insert(0, "20")
+form.campos["cantidad"].insert(0, "5")
+form.campos["stock_minimo"].insert(0, "1")
+form.campos["descripcion"].insert(0, "prueba")
+form._guardar_accion()
+form.update()
+assert not form.winfo_exists()  # se cerró al guardar
+print("formulario producto OK")
+
+# Movimiento sobre un producto de la BD temporal
+lista = database.listar_productos(query="PM-001")
+mov_form = ui.FormularioMovimiento(ventana_principal, "Entrada de stock",
+                                   lista[0])
+ventana_principal.update()
+mov_form.update()
+assert mov_form.winfo_children()  # tiene contenido
+geo_mov = mov_form.geometry()
+assert int(geo_mov.split("+")[0].split("x")[1]) >= 460, geo_mov
+print("geometría ventana movimiento:", geo_mov)
+mov_form.destroy()
+print("formulario movimiento OK")
+
 app.destroy()
+print("SMOKE-OK")

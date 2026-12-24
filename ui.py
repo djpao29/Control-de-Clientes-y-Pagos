@@ -781,8 +781,11 @@ class VentanaModal(ctk.CTkToplevel):
 
         ctk.CTkLabel(self, text=titulo, font=FONT_TITULO,
                      text_color=C_TEXTO).pack(pady=(20, 2))
-        self.cuerpo = ctk.CTkFrame(self, fg_color="transparent")
-        self.cuerpo.pack(fill="both", expand=True, padx=22)
+        # Cuerpo desplazable: si el formulario es más alto que la ventana,
+        # aparece una barra de scroll y los botones SIEMPRE son visibles.
+        self.cuerpo = ctk.CTkScrollableFrame(self, fg_color="transparent",
+                                             corner_radius=0)
+        self.cuerpo.pack(fill="both", expand=True, padx=8)
         self.resultado = None
         self._guardar = None
 
@@ -1858,7 +1861,8 @@ class FormularioProducto(VentanaModal):
     def __init__(self, master, titulo, categorias, datos=None, editar=False,
                  guardar=None):
         super().__init__(master, titulo)
-        self.geometry(f"470x640+{master.winfo_rootx() + 60}"
+        # Alto mayor: con 8 campos el pie de botones debe quedar dentro de la ventana
+        self.geometry(f"470x800+{master.winfo_rootx() + 60}"
                       f"+{master.winfo_rooty() + 40}")
         self._guardar = guardar
         self.campos = {}
