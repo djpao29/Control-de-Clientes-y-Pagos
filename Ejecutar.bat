@@ -2,26 +2,47 @@
 chcp 65001 >nul
 title Control de Clientes y Pagos
 
+set "LOG=%~dp0ejecutar_log.txt"
+echo === Ejecutar.bat iniciado el %DATE% %TIME% === > "%LOG%"
+
 :: Ir a la carpeta del proyecto
 cd /d "%~dp0"
+echo Carpeta del proyecto: %CD% >> "%LOG%"
 
-:: Comprobar que Python está instalado
-python --version >nul 2>nul
-if errorlevel 1 (
-    echo Python no esta instalado o no esta en el PATH.
-    echo Descargalo desde https://www.python.org/downloads/
-    echo e instala marcando la casilla "Add Python to PATH".
+:: Comprobar que existe main.py
+if not exist "main.py" (
+    echo ERROR: main.py no existe en esta carpeta. >> "%LOG%"
+    echo ERROR: main.py no existe en esta carpeta.
     pause
     exit /b 1
 )
 
-:: Comprobar la interfaz gráfica (customtkinter)
-python -c "import customtkinter" >nul 2>nul
+:: Localizar Python: primero python, si no el lanzador py de Windows
+set "PY="
+where python >nul 2>nul
+if %errorlevel%==0 set "PY=python"
+if not defined PY (
+    where py >nul 2>nul
+    if %errorlevel%==0 set "PY=py"
+)
+if not defined PY (
+    echo ERROR: Python no esta instalado o no esta en el PATH. >> "%LOG%"
+    echo Python no esta instalado o no esta en el PATH.
+    echo Descargalo desde https://www.python.org/downloads/
+    echo e instala marcando la casilla Add Python to PATH.
+    pause
+    exit /b 1
+)
+echo Python seleccionado: %PY% >> "%LOG%"
+%PY% --version >> "%LOG%" 2>&1
+
+:: Comprobar la interfaz grafica (customtkinter)
+%PY% -c "import customtkinter" >> "%LOG%" 2>&1
 if errorlevel 1 (
-    echo Instalando customtkinter...
-    python -m pip install customtkinter
+    echo customtkinter no disponible, instalando... >> "%LOG%"
+    %PY% -m pip install customtkinter >> "%LOG%" 2>&1
     if errorlevel 1 (
-        echo Error al instalar customtkinter. Revisa tu conexion.
+        echo Error al instalar customtkinter. Revisa tu conexion y el archivo ejecutar_log.txt
         pause
         exit /b 1
     )
@@ -29,9 +50,13 @@ if errorlevel 1 (
 
 :: Ejecutar la aplicacion
 echo Iniciando la aplicacion...
-python main.py
-if errorlevel 1 (
+%PY% main.py
+echo La aplicacion termino con codigo de error: %errorlevel% >> "%LOG%"
+if %errorlevel% neq 0 (
     echo.
     echo La aplicacion termino con un error.
-    pause
+    echo Revisa el archivo ejecutar_log.txt de esta carpeta.
 )
+
+:: Nunca cerrar la ventana de golpe: pausar al final
+pause
