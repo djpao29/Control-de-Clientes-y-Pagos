@@ -4,14 +4,142 @@ La interfaz nunca toca la base de datos directamente; usa esta capa.
 """
 import csv
 import datetime
-import shutil
+import math
+import os
+import re
+import sqlite3
+import uuid
+from datetime import date
 from pathlib import Path
 
 import database
+from babel.dates import format_date, format_datetime, parse_date
+from babel.numbers import (
+    NumberFormatError,
+    format_currency,
+    format_decimal,
+    parse_decimal,
+)
+from fpdf import FPDF
+from fpdf.errors import FPDFException
 
 
 class ValidationError(Exception):
     """Dato introducido por el usuario no válido."""
+
+
+REGIONES = {
+    "es_DO": {"pais": "República Dominicana", "moneda": "DOP"},
+    "en_US": {"pais": "Estados Unidos", "moneda": "USD"},
+    "es_ES": {"pais": "España", "moneda": "EUR"},
+    "es_MX": {"pais": "México", "moneda": "MXN"},
+    "es_CO": {"pais": "Colombia", "moneda": "COP"},
+    "es_AR": {"pais": "Argentina", "moneda": "ARS"},
+    "es_CL": {"pais": "Chile", "moneda": "CLP"},
+    "es_PE": {"pais": "Perú", "moneda": "PEN"},
+    "pt_BR": {"pais": "Brasil", "moneda": "BRL"},
+    "es_GT": {"pais": "Guatemala", "moneda": "GTQ"},
+    "es_CR": {"pais": "Costa Rica", "moneda": "CRC"},
+    "en_CA": {"pais": "Canadá", "moneda": "CAD"},
+    "en_GB": {"pais": "Reino Unido", "moneda": "GBP"},
+    "ja_JP": {"pais": "Japón", "moneda": "JPY"},
+}
+
+
+def obtener_region():
+    locale = database.config_obtener("region", "es_DO")
+    if locale not in REGIONES:
+        raise ValidationError(
+            f"La región guardada '{locale}' no está disponible. "
+            "Selecciona una región válida en Configuración.")
+    return {"locale": locale, **REGIONES[locale]}
+
+
+def opciones_regionales():
+    return [
+        f"{datos['pais']} ({datos['moneda']})"
+        for datos in REGIONES.values()
+    ]
+
+
+def region_desde_opcion(opcion):
+    for locale, datos in REGIONES.items():
+        if opcion == f"{datos['pais']} ({datos['moneda']})":
+            return locale
+    raise ValidationError("Selecciona una región disponible.")
+
+
+def guardar_region(locale):
+    if locale not in REGIONES:
+        raise ValidationError("La región seleccionada no es válida.")
+    database.config_guardar("region", locale)
+
+
+def codigo_moneda():
+    return obtener_region()["moneda"]
+
+
+def formatear_dinero(valor):
+    region = obtener_region()
+    return format_currency(
+        valor, region["moneda"], locale=region["locale"],
+        currency_digits=False)
+
+
+def formatear_numero(valor, decimales=2):
+    region = obtener_region()
+    patron = "#,##0" if decimales == 0 else f"#,##0.{('0' * decimales)}"
+    return format_decimal(valor, format=patron, locale=region["locale"])
+
+
+def formatear_fecha(fecha):
+    try:
+        fecha_obj = (fecha if isinstance(fecha, date)
+                     else date.fromisoformat(str(fecha)))
+    except ValueError:
+        return str(fecha)
+    return format_date(fecha_obj, format="short", locale=obtener_region()["locale"])
+
+
+def formatear_fecha_hora(fecha_hora):
+    if isinstance(fecha_hora, str):
+        fecha_hora = datetime.datetime.fromisoformat(fecha_hora)
+    return format_datetime(fecha_hora, locale=obtener_region()["locale"])
+
+
+def formatear_mes(mes):
+    ano, numero_mes = (int(parte) for parte in mes.split("-"))
+    return format_date(
+        date(ano, numero_mes, 1), format="MMM yyyy",
+        locale=obtener_region()["locale"])
+
+
+def _numero_local(texto):
+    limpio = re.sub(r"[^0-9,.\-+]", "", str(texto).strip())
+    if not limpio or limpio in {"+", "-", ".", ","}:
+        raise ValueError
+    if "." not in limpio and "," in limpio:
+        decimales = limpio.rsplit(",", 1)[1]
+        if 1 <= len(decimales) <= 2:
+            return float(limpio.replace(",", "."))
+    if "," not in limpio and "." in limpio:
+        decimales = limpio.rsplit(".", 1)[1]
+        if 1 <= len(decimales) <= 2:
+            return float(limpio)
+    try:
+        return float(parse_decimal(limpio, locale=obtener_region()["locale"]))
+    except NumberFormatError as e:
+        raise ValueError from e
+
+
+def parsear_numero(texto):
+    try:
+        numero = _numero_local(texto)
+    except (ValueError, TypeError) as e:
+        raise ValidationError("Introduce un número válido para la región seleccionada.") from e
+    if not math.isfinite(numero):
+        raise ValidationError("El número debe ser finito.")
+    return numero
 
 
 # ------------------------------------------------------------- VALIDACIONES
@@ -47,10 +175,10 @@ def validar_direccion(direccion):
 
 def validar_monto(texto):
     try:
-        monto = float(str(texto).replace(",", ".").strip())
-    except ValueError:
+        monto = parsear_numero(texto)
+    except ValidationError:
         raise ValidationError("El monto debe ser un número válido.")
-    if monto <= 0:
+    if not math.isfinite(monto) or monto <= 0:
         raise ValidationError("El monto debe ser mayor que cero.")
     if monto > 1_000_000_000:
         raise ValidationError("El monto es demasiado grande.")
@@ -60,10 +188,18 @@ def validar_monto(texto):
 def validar_fecha(texto):
     texto = texto.strip()
     try:
-        datetime.datetime.strptime(texto, "%Y-%m-%d")
+        return datetime.date.fromisoformat(texto).isoformat()
     except ValueError:
-        raise ValidationError("La fecha debe tener el formato AAAA-MM-DD (ej. 2026-12-20).")
-    return texto
+        try:
+            fecha = parse_date(texto, locale=obtener_region()["locale"])
+        except (ValueError, TypeError) as e:
+            ejemplo = formatear_fecha("2026-12-24")
+            raise ValidationError(
+                f"La fecha debe tener el formato local (ej. {ejemplo}) "
+                "o AAAA-MM-DD.") from e
+        if fecha is None:
+            raise ValidationError("La fecha no es válida.")
+        return fecha.isoformat()
 
 
 def validar_concepto(concepto):
@@ -255,51 +391,63 @@ def generar_informe(desde=None, hasta=None):
 def exportar_informe_csv(informe):
     """Exporta el informe a CSV (una sección por bloque de datos)."""
     ruta = _nombre_archivo("informe_clientes_pagos", ".csv")
+    moneda = codigo_moneda()
     with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         r = informe["resumen"]
         p = informe["periodo"]
         w.writerow(["INFORME DE CLIENTES Y PAGOS"])
-        w.writerow(["Período", informe["desde"], "hasta", informe["hasta"]])
-        w.writerow(["Generado", informe["generado"]])
+        w.writerow(["Período", formatear_fecha(informe["desde"]), "hasta",
+                    formatear_fecha(informe["hasta"])])
+        w.writerow(["Generado", formatear_fecha_hora(informe["generado"])])
         w.writerow([])
         w.writerow(["RESUMEN GENERAL"])
         w.writerow(["Total de clientes", r["total_clientes"]])
         w.writerow(["Clientes activos (30 días)", r["clientes_activos"]])
-        w.writerow(["Ingresos del mes actual (RD$)", f"{r['ingresos_mes']:.2f}"])
+        w.writerow([f"Ingresos del mes actual ({moneda})",
+                    formatear_numero(r["ingresos_mes"])])
         w.writerow(["Pagos del mes actual", r["pagos_mes"]])
         w.writerow(["Pagos pendientes", r["pendientes"]])
-        w.writerow(["Monto pendiente (RD$)", f"{r['pendientes_monto']:.2f}"])
+        w.writerow([f"Monto pendiente ({moneda})",
+                    formatear_numero(r["pendientes_monto"])])
         w.writerow(["Pagos vencidos", r["vencidos"]])
-        w.writerow(["Total recibido histórico (RD$)", f"{r['total_recibido']:.2f}"])
+        w.writerow([f"Total recibido histórico ({moneda})",
+                    formatear_numero(r["total_recibido"])])
         w.writerow([])
         w.writerow(["TOTALES DEL PERÍODO"])
-        w.writerow(["Pagados", p["n_pagados"], f"{p['total_pagados']:.2f}"])
-        w.writerow(["Pendientes", p["n_pendientes"], f"{p['total_pendientes']:.2f}"])
+        w.writerow(["Pagados", p["n_pagados"],
+                    formatear_numero(p["total_pagados"])])
+        w.writerow(["Pendientes", p["n_pendientes"],
+                    formatear_numero(p["total_pendientes"])])
         w.writerow(["Vencidos", p["n_vencidos"]])
         w.writerow([])
         w.writerow(["INGRESOS POR MES"])
-        w.writerow(["Mes", "Pagos", "Ingresos (RD$)", "Pendiente (RD$)"])
+        w.writerow(["Mes", "Pagos", f"Ingresos ({moneda})",
+                    f"Pendiente ({moneda})"])
         for m in informe["meses"]:
-            w.writerow([m["mes"], m["cantidad"],
-                        f"{m['ingresos']:.2f}", f"{m['pendiente']:.2f}"])
+            w.writerow([formatear_mes(m["mes"]), m["cantidad"],
+                        formatear_numero(m["ingresos"]),
+                        formatear_numero(m["pendiente"])])
         w.writerow([])
         w.writerow(["TOP CLIENTES"])
-        w.writerow(["Cliente", "Pagos confirmados", "Ingresos (RD$)"])
+        w.writerow(["Cliente", "Pagos confirmados", f"Ingresos ({moneda})"])
         for t in informe["top"]:
-            w.writerow([t["nombre"], t["pagos"], f"{t['total']:.2f}"])
+            w.writerow([t["nombre"], t["pagos"],
+                        formatear_numero(t["total"])])
         w.writerow([])
         w.writerow(["PAGOS PENDIENTES / VENCIDOS"])
-        w.writerow(["Cliente", "Fecha", "Monto (RD$)", "Concepto", "Estado"])
+        w.writerow(["Cliente", "Fecha", f"Monto ({moneda})",
+                    "Concepto", "Estado"])
         for pag in informe["pendientes"]:
-            w.writerow([pag["nombre"], pag["fecha"],
-                        f"{pag['monto']:.2f}", pag["concepto"],
+            w.writerow([pag["nombre"], formatear_fecha(pag["fecha"]),
+                        formatear_numero(pag["monto"]), pag["concepto"],
                         estado_real(pag)])
         w.writerow([])
         w.writerow(["VENTAS DEL PERÍODO (POS)"])
         v = informe.get("ventas", {})
         w.writerow(["Ventas activas", v.get("n_ventas", 0)])
-        w.writerow(["Ingresos de ventas (RD$)", f"{v.get('ingresos', 0):.2f}"])
+        w.writerow([f"Ingresos de ventas ({moneda})",
+                    formatear_numero(v.get("ingresos", 0))])
     return str(ruta)
 
 
@@ -311,24 +459,29 @@ def exportar_informe_txt(informe):
     lineas = [
         "INFORME DE CLIENTES Y PAGOS",
         "=" * 50,
-        f"Período analizado : {informe['desde']} al {informe['hasta']}",
-        f"Generado          : {informe['generado']}",
+        f"Período analizado : {formatear_fecha(informe['desde'])} al "
+        f"{formatear_fecha(informe['hasta'])}",
+        f"Generado          : {formatear_fecha_hora(informe['generado'])}",
         "",
         "RESUMEN GENERAL",
         "-" * 50,
         f"Total de clientes................: {r['total_clientes']}",
         f"Clientes activos (últ. 30 días)..: {r['clientes_activos']}",
-        f"Ingresos del mes actual..........: RD$ {r['ingresos_mes']:,.2f}",
+        f"Ingresos del mes actual..........: {formatear_dinero(r['ingresos_mes'])}",
         f"Pagos del mes actual.............: {r['pagos_mes']}",
         f"Pagos pendientes.................: {r['pendientes']}",
-        f"Monto pendiente..................: RD$ {r['pendientes_monto']:,.2f}",
+        f"Monto pendiente..................: {formatear_dinero(r['pendientes_monto'])}",
         f"Pagos vencidos...................: {r['vencidos']}",
-        f"Total recibido (histórico).......: RD$ {r['total_recibido']:,.2f}",
+        f"Total recibido (histórico).......: {formatear_dinero(r['total_recibido'])}",
         "",
-        f"TOTALES DEL PERÍODO ({informe['desde']} al {informe['hasta']})",
+        f"TOTALES DEL PERÍODO "
+        f"({formatear_fecha(informe['desde'])} al "
+        f"{formatear_fecha(informe['hasta'])})",
         "-" * 50,
-        f"Pagados     : {p['n_pagados']:>4}  por RD$ {p['total_pagados']:,.2f}",
-        f"Pendientes  : {p['n_pendientes']:>4}  por RD$ {p['total_pendientes']:,.2f}",
+        f"Pagados     : {p['n_pagados']:>4}  por "
+        f"{formatear_dinero(p['total_pagados'])}",
+        f"Pendientes  : {p['n_pendientes']:>4}  por "
+        f"{formatear_dinero(p['total_pendientes'])}",
         f"Vencidos    : {p['n_vencidos']:>4}",
         "",
         "INGRESOS POR MES",
@@ -337,8 +490,8 @@ def exportar_informe_txt(informe):
     for m in informe["meses"]:
         lineas.append(
             f"{m['mes']}  |  pagos: {m['cantidad']:>3}  |  "
-            f"ingresos: RD$ {m['ingresos']:>12,.2f}  |  "
-            f"pendiente: RD$ {m['pendiente']:>12,.2f}"
+            f"ingresos: {formatear_dinero(m['ingresos'])}  |  "
+            f"pendiente: {formatear_dinero(m['pendiente'])}"
         )
     if not informe["meses"]:
         lineas.append("(sin pagos registrados en el período)")
@@ -348,7 +501,7 @@ def exportar_informe_txt(informe):
     for i, t in enumerate(informe["top"], 1):
         lineas.append(
             f"{i:>2}. {t['nombre']:<30} pagos: {t['pagos']:>3}  "
-            f"ingresos: RD$ {t['total']:>12,.2f}"
+            f"ingresos: {formatear_dinero(t['total'])}"
         )
     if not informe["top"]:
         lineas.append("(sin pagos confirmados en el período)")
@@ -357,8 +510,9 @@ def exportar_informe_txt(informe):
     lineas.append("-" * 50)
     for pag in informe["pendientes"]:
         lineas.append(
-            f"{pag['nombre']:<30} {pag['fecha']}  "
-            f"RD$ {pag['monto']:>12,.2f}  [{estado_real(pag)}]  {pag['concepto']}"
+            f"{pag['nombre']:<30} {formatear_fecha(pag['fecha'])}  "
+            f"{formatear_dinero(pag['monto'])}  [{estado_real(pag)}]  "
+            f"{pag['concepto']}"
         )
     if not informe["pendientes"]:
         lineas.append("(sin pagos pendientes)")
@@ -367,7 +521,8 @@ def exportar_informe_txt(informe):
     lineas.append("-" * 50)
     v = informe.get("ventas", {})
     lineas.append(f"Ventas activas.............: {v.get('n_ventas', 0)}")
-    lineas.append(f"Ingresos de ventas.........: RD$ {v.get('ingresos', 0):,.2f}")
+    lineas.append(
+        f"Ingresos de ventas.........: {formatear_dinero(v.get('ingresos', 0))}")
     ruta.write_text("\n".join(lineas), encoding="utf-8")
     return str(ruta)
 
@@ -380,10 +535,11 @@ def exportar_clientes_csv(query=""):
     """
     ruta = _nombre_archivo("clientes", ".csv")
     clientes = database.buscar_clientes(query) if query else database.listar_clientes()
+    moneda = codigo_moneda()
     with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["Nombre", "Teléfono", "Dirección", "Fecha de registro",
-                    "Total pagado (RD$)", "Pagos pendientes (RD$)"])
+                    f"Total pagado ({moneda})", f"Pagos pendientes ({moneda})"])
         for cli in clientes:
             pagos_cli = database.listar_pagos(id_cliente=cli["id"])
             recibido = sum(p["monto"] for p in pagos_cli
@@ -391,8 +547,9 @@ def exportar_clientes_csv(query=""):
             pendiente = sum(p["monto"] for p in pagos_cli
                             if p["estado"] == "pendiente")
             w.writerow([cli["nombre"], cli["telefono"] or "", cli["direccion"],
-                        cli["fecha_registro"], f"{recibido:.2f}",
-                        f"{pendiente:.2f}"])
+                        formatear_fecha(cli["fecha_registro"]),
+                        formatear_numero(recibido),
+                        formatear_numero(pendiente)])
     return str(ruta)
 
 
@@ -402,22 +559,91 @@ def exportar_historial_csv():
     pagos = database.listar_pagos()
     with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["ID", "Cliente", "Fecha", "Monto (RD$)", "Concepto", "Estado"])
+        w.writerow(["ID", "Cliente", "Fecha", f"Monto ({codigo_moneda()})",
+                    "Concepto", "Estado"])
         for pag in pagos:
-            w.writerow([pag["id"], pag["nombre"], pag["fecha"],
-                        f"{pag['monto']:.2f}", pag["concepto"], estado_real(pag)])
+            w.writerow([pag["id"], pag["nombre"],
+                        formatear_fecha(pag["fecha"]),
+                        formatear_numero(pag["monto"]), pag["concepto"],
+                        estado_real(pag)])
     return str(ruta)
 
 
 # ------------------------------------------------------ MANTENIMIENTO
 def respaldar_base_de_datos():
-    """Copia la base de datos a la carpeta 'respaldos' con fecha."""
+    """Crea una copia consistente de SQLite en la carpeta 'respaldos'."""
     carpeta = database.DATA_DIR / "respaldos"
-    carpeta.mkdir(exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    carpeta.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     destino = carpeta / f"clientes_pagos_{stamp}.db"
-    shutil.copy2(database.DB_PATH, destino)
+    _crear_respaldo_sqlite(destino)
     return str(destino)
+
+
+def respaldar_automaticamente():
+    """Crea un respaldo diario al iniciar y conserva las copias más recientes."""
+    carpeta = database.DATA_DIR / "respaldos"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    hoy = datetime.date.today().strftime("%Y%m%d")
+    destino = carpeta / f"clientes_pagos_diario_{hoy}.db"
+    if destino.exists():
+        return None
+    _crear_respaldo_sqlite(destino)
+    copias = sorted(carpeta.glob("clientes_pagos_diario_*.db"))
+    for antigua in copias[:-30]:
+        antigua.unlink()
+    return str(destino)
+
+
+def _crear_respaldo_sqlite(destino):
+    """Usa la API de backup de SQLite para evitar copiar una base activa."""
+    temporal = destino.with_name(f".{destino.name}.{uuid.uuid4().hex}.tmp")
+    origen = None
+    copia = None
+    try:
+        origen = database.conectar()
+        copia = sqlite3.connect(temporal)
+        origen.backup(copia)
+        resultado = copia.execute("PRAGMA integrity_check").fetchone()[0]
+        if resultado != "ok":
+            raise database.DatabaseError(
+                f"La copia de seguridad no pasó la verificación: {resultado}")
+        copia.close()
+        copia = None
+        os.replace(temporal, destino)
+    except sqlite3.Error as e:
+        raise database.DatabaseError(
+            f"No se pudo crear la copia de seguridad: {e}") from e
+    finally:
+        if copia is not None:
+            copia.close()
+        if origen is not None:
+            origen.close()
+        if temporal.exists():
+            temporal.unlink()
+
+
+def cerrar_caja(efectivo_contado, fecha=None):
+    """Valida y guarda el cierre diario con el usuario configurado."""
+    fecha = validar_fecha(fecha or fecha_hoy())
+    try:
+        contado = parsear_numero(efectivo_contado)
+    except ValidationError as e:
+        raise ValidationError("El efectivo contado debe ser un número válido.") from e
+    if not math.isfinite(contado) or contado < 0 or contado > 1_000_000_000:
+        raise ValidationError(
+            "El efectivo contado debe estar entre "
+            f"{formatear_dinero(0)} y {formatear_dinero(1_000_000_000)}.")
+    usuario = database.config_obtener("usuario", "Administrador")
+    try:
+        return database.cerrar_caja(fecha, round(contado, 2), usuario)
+    except database.DatabaseError as e:
+        raise ValidationError(str(e)) from e
+
+
+def obtener_cierre_caja(fecha=None):
+    """Devuelve el cierre diario guardado, si existe."""
+    return database.obtener_cierre_caja(validar_fecha(fecha or fecha_hoy()))
 
 
 # -------------------------------------------------------- IDENTIDAD
@@ -449,10 +675,10 @@ def guardar_identidad(empresa, usuario):
 def _numero_positivo(texto, campo):
     """Convierte texto a float positivo; error claro si no lo es."""
     try:
-        valor = float(str(texto).replace(",", ".").strip())
-    except ValueError:
+        valor = parsear_numero(texto)
+    except ValidationError:
         raise ValidationError(f"{campo}: introduce un número válido.")
-    if valor <= 0:
+    if not math.isfinite(valor) or valor <= 0:
         raise ValidationError(f"{campo}: debe ser mayor que cero.")
     return valor
 
@@ -615,8 +841,8 @@ def validar_metodo_pago(metodo):
 def validar_descuento(texto):
     """Porcentaje de descuento entre 0 y 100."""
     try:
-        pct = float(str(texto).replace(",", ".").strip() or 0)
-    except ValueError:
+        pct = parsear_numero(texto or 0)
+    except ValidationError:
         raise ValidationError("El descuento debe ser un porcentaje válido.")
     if not (0 <= pct <= 100):
         raise ValidationError("El descuento debe estar entre 0% y 100%.")
@@ -627,8 +853,8 @@ def obtener_impuesto_pct():
     """Porcentaje de impuesto configurado (0 por defecto)."""
     texto = database.config_obtener("impuesto_pct", "0")
     try:
-        pct = float(str(texto).replace(",", ".").strip() or 0)
-    except ValueError:
+        pct = parsear_numero(texto or "0")
+    except ValidationError:
         pct = 0.0
     if not (0 <= pct <= 100):
         pct = 0.0
@@ -670,15 +896,15 @@ def calcular_venta(items, descuento_pct, impuesto_pct=0):
 def validar_recibido(total, texto):
     """Monto recibido en efectivo y el cambio correspondiente."""
     try:
-        recibido = float(str(texto).replace(",", ".").strip())
-    except ValueError:
+        recibido = parsear_numero(texto)
+    except ValidationError:
         raise ValidationError("El monto recibido debe ser un número válido.")
-    if recibido <= 0:
+    if not math.isfinite(recibido) or recibido <= 0:
         raise ValidationError("El monto recibido debe ser mayor que cero.")
     if recibido + 0.005 < total:
         raise ValidationError(
-            f"El monto recibido (RD$ {recibido:,.2f}) es menor que el total "
-            f"(RD$ {total:,.2f}).")
+            f"El monto recibido ({formatear_dinero(recibido)}) es menor "
+            f"que el total ({formatear_dinero(total)}).")
     return round(recibido, 2), round(recibido - total, 2)
 
 
@@ -706,10 +932,10 @@ def confirmar_venta(cliente_id, cliente_nombre, metodo_pago,
     calculo = calcular_venta(items, descuento_pct, impuesto_pct)
     if metodo_pago == "efectivo":
         try:
-            recibido = float(str(recibido_texto).replace(",", ".").strip())
-        except ValueError:
+            recibido = parsear_numero(recibido_texto)
+        except ValidationError:
             raise ValidationError("El monto recibido debe ser un número válido.")
-        if recibido < 0:
+        if not math.isfinite(recibido) or recibido < 0:
             raise ValidationError("El monto recibido no puede ser negativo.")
         recibido = round(recibido, 2)
         if recibido + 0.005 < calculo["total"]:
@@ -756,7 +982,7 @@ def generar_comprobante(id_venta):
         empresa.upper(),
         "=" * ancho,
         f"COMPROBANTE DE VENTA {venta['factura']}",
-        f"Fecha : {venta['fecha']}   Hora: {venta['hora']}",
+        f"Fecha : {formatear_fecha(venta['fecha'])}   Hora: {venta['hora']}",
         f"Cliente: {venta['cliente_nombre']}",
         f"Método: {METODOS_PAGO_ES.get(venta['metodo_pago'], venta['metodo_pago'])}",
         "-" * ancho,
@@ -768,21 +994,28 @@ def generar_comprobante(id_venta):
     for det in detalles:
         lineas.append(
             f"{det['nombre'][:26]:<26} {det['cantidad']:>3} x "
-            f"RD$ {det['precio_unitario']:>9,.2f} = RD$ {det['subtotal']:>10,.2f}")
+            f"{formatear_dinero(det['precio_unitario'])} = "
+            f"{formatear_dinero(det['subtotal'])}")
     lineas.append("-" * ancho)
-    lineas.append(f"{'Subtotal':<{ancho - 12}}RD$ {venta['subtotal']:>10,.2f}")
+    lineas.append(
+        f"{'Subtotal':<{ancho - 12}}{formatear_dinero(venta['subtotal'])}")
     if venta["descuento"]:
-        lineas.append(f"{'Descuento':<{ancho - 12}}RD$ {venta['descuento']:>10,.2f}")
+        lineas.append(
+            f"{'Descuento':<{ancho - 12}}{formatear_dinero(venta['descuento'])}")
     if venta["impuesto"]:
-        lineas.append(f"{'Impuesto':<{ancho - 12}}RD$ {venta['impuesto']:>10,.2f}")
-    lineas.append(f"{'TOTAL':<{ancho - 12}}RD$ {venta['total']:>10,.2f}")
+        lineas.append(
+            f"{'Impuesto':<{ancho - 12}}{formatear_dinero(venta['impuesto'])}")
+    lineas.append(f"{'TOTAL':<{ancho - 12}}{formatear_dinero(venta['total'])}")
     if venta["metodo_pago"] == "efectivo":
-        lineas.append(f"{'Recibido':<{ancho - 12}}RD$ {venta['monto_recibido']:>10,.2f}")
-        lineas.append(f"{'Cambio':<{ancho - 12}}RD$ {venta['cambio']:>10,.2f}")
+        lineas.append(
+            f"{'Recibido':<{ancho - 12}}"
+            f"{formatear_dinero(venta['monto_recibido'])}")
+        lineas.append(
+            f"{'Cambio':<{ancho - 12}}{formatear_dinero(venta['cambio'])}")
         pendiente = round(venta["total"] - venta["monto_recibido"], 2)
         if pendiente > 0:
             lineas.append(f"{'Pendiente (crédito)':<{ancho - 12}}"
-                          f"RD$ {pendiente:>10,.2f}")
+                          f"{formatear_dinero(pendiente)}")
             lineas.append("Quedará como cuenta por cobrar del cliente.")
     lineas.append("=" * ancho)
     lineas.append("¡Gracias por su compra!")
@@ -791,22 +1024,59 @@ def generar_comprobante(id_venta):
     return str(ruta)
 
 
-def imprimir_comprobante(id_venta):
-    """Genera el comprobante y lo envía a la impresora predeterminada.
+def generar_comprobante_pdf(id_venta):
+    """Genera una versión PDF del comprobante con una fuente Unicode."""
+    ruta_txt = Path(generar_comprobante(id_venta))
+    ruta_pdf = ruta_txt.with_suffix(".pdf")
+    carpeta_fuentes = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    fuentes = (
+        ("Arial", carpeta_fuentes / "arial.ttf", carpeta_fuentes / "arialbd.ttf"),
+        ("SegoeUI", carpeta_fuentes / "segoeui.ttf",
+         carpeta_fuentes / "segoeuib.ttf"),
+    )
+    seleccion = next(
+        ((familia, normal, negrita) for familia, normal, negrita in fuentes
+         if normal.is_file()),
+        None,
+    )
+    if seleccion is None:
+        raise ValidationError(
+            "No se encontró una fuente Unicode de Windows para crear el PDF.")
 
-    'os.startfile(ruta, \"print\")' es específico de Windows; si el sistema
-    no lo soporta se lanza un error claro y el archivo queda generado.
-    """
-    import os
-    ruta = generar_comprobante(id_venta)
+    familia, normal, negrita = seleccion
     try:
-        os.startfile(ruta, "print")
+        pdf = FPDF()
+        pdf.set_margins(18, 18, 18)
+        pdf.set_auto_page_break(auto=True, margin=18)
+        pdf.add_font(familia, fname=str(normal))
+        tiene_negrita = negrita.is_file()
+        if tiene_negrita:
+            pdf.add_font(familia, style="B", fname=str(negrita))
+        pdf.add_page()
+        pdf.set_title(f"Comprobante {ruta_txt.stem.removeprefix('comprobante_')}")
+        for indice, linea in enumerate(ruta_txt.read_text(encoding="utf-8").splitlines()):
+            if not linea:
+                pdf.ln(2)
+                continue
+            estilo = "B" if indice == 0 and tiene_negrita else ""
+            tamano = 13 if indice == 0 else 9
+            pdf.set_font(familia, style=estilo, size=tamano)
+            pdf.multi_cell(w=pdf.epw, h=5, text=linea)
+        pdf.output(str(ruta_pdf))
+    except FPDFException as e:
+        raise ValidationError(f"No se pudo generar el comprobante PDF: {e}") from e
+    return str(ruta_pdf)
+
+
+def imprimir_comprobante(id_venta):
+    """Genera el comprobante PDF y lo abre con el visor predeterminado."""
+    ruta = generar_comprobante_pdf(id_venta)
+    try:
+        os.startfile(ruta)
     except AttributeError:
         raise ValidationError(
-            "Impresión no disponible en este sistema, pero el comprobante "
-            f"se generó en: {ruta}")
+            f"No se puede abrir el PDF automáticamente, pero se generó en: {ruta}")
     except OSError as e:
         raise ValidationError(
-            f"No se pudo enviar a la impresora ({e}), pero el comprobante "
-            f"se generó en: {ruta}")
+            f"No se pudo abrir el PDF ({e}), pero se generó en: {ruta}")
     return ruta

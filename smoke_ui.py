@@ -1,6 +1,7 @@
 import sys, os, tempfile, pathlib
 sys.path.insert(0, r"c:\Users\PC\Desktop\CONTROL DE CLIENTES Y PAGOS")
 import database
+import logic
 import ui
 import sqlite3
 
@@ -27,6 +28,23 @@ for destino in ["dashboard", "clientes", "pagos", "historial", "inventario",
     app.mostrar(destino)
     app.update()
 print("UI-OK")
+
+config = app.paginas["configuracion"]
+assert config.combo_region.get() == "República Dominicana (DOP)"
+assert config.btn_aplicar_region is not None
+askyesno_original = ui.messagebox.askyesno
+showinfo_original = ui.messagebox.showinfo
+ui.messagebox.askyesno = lambda *args, **kwargs: True
+ui.messagebox.showinfo = lambda *args, **kwargs: None
+try:
+    config.combo_region.set("España (EUR)")
+    config.aplicar_region()
+    assert database.config_obtener("region") == "es_ES"
+    assert "€" in ui.fmt_dinero(1234.5)
+finally:
+    ui.messagebox.askyesno = askyesno_original
+    ui.messagebox.showinfo = showinfo_original
+print("selector regional y persistencia OK")
 
 # ------- Los formularios modales deben mostrar sus botones sin cortarse
 ventana_principal = app.winfo_toplevel()

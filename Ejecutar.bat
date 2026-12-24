@@ -48,6 +48,30 @@ if errorlevel 1 (
     )
 )
 
+:: Comprobar la biblioteca usada para generar comprobantes PDF
+%PY% -c "import fpdf; assert int(fpdf.__version__.split('.')[0]) >= 2" >> "%LOG%" 2>&1
+if errorlevel 1 (
+    echo fpdf2 no disponible, instalando... >> "%LOG%"
+    %PY% -m pip install "fpdf2>=2.8,<3" >> "%LOG%" 2>&1
+    if errorlevel 1 (
+        echo Error al instalar fpdf2. Revisa tu conexion y el archivo ejecutar_log.txt
+        pause
+        exit /b 1
+    )
+)
+
+:: Comprobar la biblioteca usada para formatos regionales
+%PY% -c "import babel" >> "%LOG%" 2>&1
+if errorlevel 1 (
+    echo Babel no disponible, instalando... >> "%LOG%"
+    %PY% -m pip install "Babel>=2.15,<3" >> "%LOG%" 2>&1
+    if errorlevel 1 (
+        echo Error al instalar Babel. Revisa tu conexion y el archivo ejecutar_log.txt
+        pause
+        exit /b 1
+    )
+)
+
 :: Ejecutar la aplicacion
 echo Iniciando la aplicacion...
 %PY% main.py

@@ -9,6 +9,7 @@ Imprime AUDITORIA-OK al final si todo pasa.
 import datetime
 import os
 import pathlib
+import sqlite3
 import shutil
 import sys
 import tempfile
@@ -30,7 +31,8 @@ print('== 1. Esquema e inicialización ==')
 tablas = {r[0] for r in database.conectar().execute(
     "SELECT name FROM sqlite_master WHERE type='table'")}
 assert {'clientes', 'pagos', 'productos', 'movimientos_inventario',
-        'ventas', 'venta_detalles', 'caja', 'configuracion'} <= tablas
+        'ventas', 'venta_detalles', 'caja', 'cierres_caja',
+        'configuracion'} <= tablas
 print('tablas OK:', sorted(tablas))
 
 print('== 2. Clientes: alta, edición, búsqueda, duplicados ==')
@@ -206,9 +208,11 @@ ruta_txt = logic.exportar_informe_txt(informe)
 ruta_cli = logic.exportar_clientes_csv()
 ruta_his = logic.exportar_historial_csv()
 ruta_comp = logic.generar_comprobante(v1['id'])
+ruta_pdf = logic.generar_comprobante_pdf(v1['id'])
 assert os.path.exists(ruta_csv) and os.path.exists(ruta_txt)
 assert os.path.exists(ruta_cli) and os.path.exists(ruta_his)
 assert os.path.exists(ruta_comp)
+assert pathlib.Path(ruta_pdf).read_bytes().startswith(b'%PDF-')
 assert 'INFORME DE CLIENTES Y PAGOS' in pathlib.Path(ruta_txt).read_text(encoding='utf-8')
 print('informes y exportaciones OK')
 
@@ -216,9 +220,55 @@ print('== 10. Configuración e identidad ==')
 logic.guardar_identidad('Ferretería del Norte', 'Ana')
 assert logic.obtener_identidad()['empresa'] == 'Ferretería del Norte'
 assert logic.obtener_impuesto_pct() == 18.0
+importe_original = database.listar_pagos()[0]['monto']
+logic.guardar_region('es_ES')
+assert database.config_obtener('region') == 'es_ES'
+assert '€' in logic.formatear_dinero(1234.5)
+assert logic.parsear_numero('1.234,50') == 1234.5
+assert logic.parsear_numero('1234.50') == 1234.5
+fecha_local = logic.formatear_fecha('2026-12-24')
+assert logic.validar_fecha(fecha_local) == '2026-12-24'
+assert database.listar_pagos()[0]['monto'] == importe_original
+logic.guardar_region('en_US')
+assert logic.parsear_numero('1,234.50') == 1234.5
+logic.guardar_region('es_DO')
 print('configuración OK')
 
-print('== 11. Persistencia y respaldo ==')
+print('== 11. Respaldo SQLite y respaldo diario ==')
+carpeta_datos_original = database.DATA_DIR
+carpeta_datos_prueba = pathlib.Path(tempfile.mkdtemp(prefix='respaldo_auditoria_'))
+database.DATA_DIR = carpeta_datos_prueba
+ruta_respaldo = pathlib.Path(logic.respaldar_base_de_datos())
+respaldo = sqlite3.connect(ruta_respaldo)
+try:
+    assert respaldo.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    assert respaldo.execute('SELECT COUNT(*) FROM clientes').fetchone()[0] == 2
+finally:
+    respaldo.close()
+ruta_diaria = logic.respaldar_automaticamente()
+assert ruta_diaria and pathlib.Path(ruta_diaria).exists()
+assert logic.respaldar_automaticamente() is None
+database.DATA_DIR = carpeta_datos_original
+shutil.rmtree(carpeta_datos_prueba)
+print('respaldos OK')
+
+print('== 12. Cierre diario de caja ==')
+hoy = logic.fecha_hoy()
+resumen_hoy = database.resumen_caja(hoy, hoy)
+efectivo_esperado = resumen_hoy['por_metodo'].get('efectivo', 0)
+cierre = logic.cerrar_caja(efectivo_esperado + 3, hoy)
+assert cierre['efectivo_esperado'] == efectivo_esperado
+assert cierre['diferencia'] == 3
+assert cierre['movimientos'] == resumen_hoy['movimientos']
+assert logic.obtener_cierre_caja(hoy)['usuario'] == 'Ana'
+try:
+    logic.cerrar_caja(efectivo_esperado, hoy)
+    raise AssertionError('segundo cierre del día no rechazado')
+except logic.ValidationError:
+    pass
+print('cierre de caja OK')
+
+print('== 13. Persistencia y respaldo ==')
 assert len(database.listar_clientes()) == 2
 assert len(database.listar_ventas()) == 4
 assert len(database.listar_movimientos()) == 10
@@ -227,7 +277,7 @@ shutil.copy2(database.DB_PATH, pathlib.Path(CARPETA_EXPORT) / 'respaldo.db')
 assert (pathlib.Path(CARPETA_EXPORT) / 'respaldo.db').exists()
 print('persistencia OK')
 
-print('== 12. Integridad final: sin huérfanos ni duplicados ==')
+print('== 14. Integridad final: sin huérfanos ni duplicados ==')
 conn = database.conectar()
 assert conn.execute('SELECT COUNT(*) FROM venta_detalles d LEFT JOIN '
                     'ventas v ON v.id = d.venta_id WHERE v.id IS NULL').fetchone()[0] == 0

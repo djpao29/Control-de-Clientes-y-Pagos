@@ -17,6 +17,7 @@ respaldos/
 build/
 dist/
 *.spec
+!Control de Clientes y Pagos.spec
 *.exe
 
 # Instalador generado con Inno Setup

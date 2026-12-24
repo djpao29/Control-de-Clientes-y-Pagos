@@ -6,7 +6,7 @@ Solo llama a la capa de lógica (logic.py) y lectura puntual de datos.
 """
 import math
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 
 import customtkinter as ctk
 
@@ -61,9 +61,6 @@ ICONOS_TARJETAS = {
     "ingresos_ventas": "💰",
 }
 
-MESES_ES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun",
-            "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
-
 ESTADOS_TEXTO = {"pagado": "Pagado", "pendiente": "Pendiente", "vencido": "Vencido"}
 ESTADOS_FILTRO = {"Todos": None, "Pagados": "pagado",
                   "Pendientes": "pendiente", "Vencidos": "vencido"}
@@ -99,22 +96,27 @@ def animar_fondo(widget, desde, hasta, pasos=5, intervalo=26):
 
 
 def fmt_dinero(valor):
-    return f"RD$ {valor:,.2f}"
+    return logic.formatear_dinero(valor)
+
+
+def fmt_diferencia(valor):
+    signo = "+" if valor >= 0 else "-"
+    return f"{signo}{fmt_dinero(abs(valor))}"
 
 
 def fmt_corto(valor):
     """Formato compacto para ejes y etiquetas de gráficos."""
     if abs(valor) >= 1_000_000:
-        return f"{valor / 1_000_000:,.1f}M"
+        return f"{logic.formatear_numero(valor / 1_000_000, 1)}M"
     if abs(valor) >= 1_000:
-        return f"{valor / 1_000:,.1f}K"
-    return f"{valor:,.0f}" if float(valor).is_integer() else f"{valor:,.1f}"
+        return f"{logic.formatear_numero(valor / 1_000, 1)}K"
+    decimales = 0 if float(valor).is_integer() else 1
+    return logic.formatear_numero(valor, decimales)
 
 
 def etiqueta_mes(mes):
-    """'2026-07' -> 'Jul 26'."""
-    ano, m = mes.split("-")
-    return f"{MESES_ES[int(m) - 1]} {ano[2:]}"
+    """Devuelve el nombre del mes según la región seleccionada."""
+    return logic.formatear_mes(mes)
 
 
 def meses_entre(desde, hasta, maximo=12):
@@ -359,11 +361,11 @@ class TablaProfesional(ctk.CTkFrame):
             self._filas.append((id_registro, frame, base))
 
     def _clave(self, texto):
-        """Clave de ordenación: números primero (sin RD$ ni comas), luego texto."""
+        """Clave de ordenación: números primero, luego texto."""
         t = str(texto).strip()
         try:
-            return (0, float(t.replace("RD$", "").replace(",", "").replace("%", "")))
-        except ValueError:
+            return (0, logic.parsear_numero(t))
+        except logic.ValidationError:
             return (1, t.lower())
 
     def ordenar(self, col):
@@ -882,13 +884,13 @@ class FormularioPago(VentanaModal):
         self.clientes_ids = {n: i for i, n in clientes}
 
         descripciones = {
-            "monto": "Cantidad a registrar en RD$",
-            "fecha": "Fecha del pago en formato AAAA-MM-DD",
+            "monto": f"Cantidad a registrar en {logic.codigo_moneda()}",
+            "fecha": "Fecha en el formato de la región seleccionada",
             "concepto": "Motivo del pago (servicio, quincena, etc.)",
         }
         for clave, etiqueta, placeholder in [
-            ("monto", "Monto (RD$)", "Ej. 1500.50"),
-            ("fecha", "Fecha", "Ej. 2026-12-20"),
+            ("monto", "Monto", f"Ej. {logic.formatear_numero(1500.5)}"),
+            ("fecha", "Fecha", f"Ej. {logic.formatear_fecha('2026-12-20')}"),
             ("concepto", "Concepto", "Ej. Pago mensual de servicio"),
         ]:
             caja = ctk.CTkFrame(self.cuerpo, fg_color="transparent")
@@ -901,9 +903,12 @@ class FormularioPago(VentanaModal):
                                  font=FONT, height=40)
             _estilo_entrada(entry)
             if datos:
-                entry.insert(0, datos.get(clave, ""))
+                valor = datos.get(clave, "")
+                if clave == "fecha" and valor:
+                    valor = logic.formatear_fecha(valor)
+                entry.insert(0, valor)
             elif clave == "fecha":
-                entry.insert(0, logic.fecha_hoy())
+                entry.insert(0, logic.formatear_fecha(logic.fecha_hoy()))
             entry.pack(fill="x")
             setattr(self, f"entry_{clave}", entry)
 
@@ -1075,13 +1080,13 @@ class PaginaInicio(ctk.CTkFrame):
         }
 
         v_cifra, v_desc = self.kpis["total_clientes"]
-        v_cifra.configure(text=f"{resumen['total_clientes']:,}")
+        v_cifra.configure(text=logic.formatear_numero(resumen["total_clientes"], 0))
         v_desc.configure(
             text="Registrados en el sistema" if resumen["total_clientes"]
             else "Registra tu primer cliente")
 
         v_cifra, v_desc = self.kpis["clientes_activos"]
-        v_cifra.configure(text=f"{resumen['clientes_activos']:,}")
+        v_cifra.configure(text=logic.formatear_numero(resumen["clientes_activos"], 0))
         v_desc.configure(
             text="Con pagos registrados" if resumen["clientes_activos"]
             else "Sin pagos registrados aún")
@@ -1091,7 +1096,7 @@ class PaginaInicio(ctk.CTkFrame):
         v_desc.configure(text=f"{resumen['pagos_mes']} pago(s) este mes")
 
         v_cifra, v_desc = self.kpis["pagos_pendientes"]
-        v_cifra.configure(text=f"{resumen['pendientes']:,}")
+        v_cifra.configure(text=logic.formatear_numero(resumen["pendientes"], 0))
         partes = []
         if resumen["pendientes"]:
             partes.append(f"{fmt_dinero(resumen['pendientes_monto'])} por cobrar")
@@ -1104,7 +1109,7 @@ class PaginaInicio(ctk.CTkFrame):
         hoy = logic.fecha_hoy()
         ventas_mes = database.resumen_ventas(f"{hoy[:7]}-01", hoy)
         v_cifra, v_desc = self.kpis["ventas_mes"]
-        v_cifra.configure(text=f"{ventas_mes['n_ventas']:,}")
+        v_cifra.configure(text=logic.formatear_numero(ventas_mes["n_ventas"], 0))
         v_desc.configure(
             text="Facturas activas emitidas este mes"
             if ventas_mes["n_ventas"] else "Sin ventas este mes")
@@ -1164,7 +1169,8 @@ class PaginaInicio(ctk.CTkFrame):
             for pag in pagos[-5:]:
                 estado = logic.estado_real(pag)
                 texto_estado = ESTADOS_TEXTO.get(estado, estado.capitalize())
-                lineas.append(f"{pag['fecha']}  ·  {pag['nombre']}  ·  "
+                lineas.append(f"{logic.formatear_fecha(pag['fecha'])}  ·  "
+                              f"{pag['nombre']}  ·  "
                               f"{fmt_dinero(pag['monto'])}  ·  {texto_estado}")
             self.lista_actividad.configure(
                 text="\n".join(reversed(lineas)))
@@ -1219,7 +1225,8 @@ class PaginaClientes(ctk.CTkFrame):
 
     def refrescar(self):
         filas = [(r["id"], [r["nombre"], r["telefono"] or "—",
-                            r["direccion"] or "—", r["fecha_registro"]])
+                            r["direccion"] or "—",
+                            logic.formatear_fecha(r["fecha_registro"])])
                  for r in logic.buscar_clientes(self.busqueda.get())]
         self.tabla.cargar(filas)
         self.lbl_contador.configure(text=f"{len(filas)} cliente(s)")
@@ -1347,7 +1354,7 @@ class PaginaPagos(ctk.CTkFrame):
         self.lbl_contador.pack()
 
         self.tabla = TablaProfesional(self,
-                                      columnas=["Cliente", "Fecha", "Monto (RD$)",
+                                      columnas=["Cliente", "Fecha", "Monto",
                                                 "Concepto", "Estado"],
                                       anchos=[2.2, 1.1, 1.2, 2.4, 1.0],
                                       badge_col=4, acciones=True)
@@ -1375,8 +1382,9 @@ class PaginaPagos(ctk.CTkFrame):
         for r in logic.historial_pagos(id_cliente, estado):
             estado_visible = ESTADOS_TEXTO.get(logic.estado_real(r),
                                                logic.estado_real(r).capitalize())
-            filas.append((r["id"], [r["nombre"], r["fecha"],
-                                    f"{r['monto']:,.2f}", r["concepto"],
+            filas.append((r["id"], [r["nombre"],
+                                    logic.formatear_fecha(r["fecha"]),
+                                    fmt_dinero(r["monto"]), r["concepto"],
                                     estado_visible]))
         self.tabla.cargar(filas)
         self.lbl_contador.configure(text=f"{len(filas)} pago(s)")
@@ -1519,7 +1527,7 @@ class PaginaHistorial(ctk.CTkFrame):
         self.lbl_resumen.pack(fill="x", padx=18)
 
         self.tabla = TablaProfesional(self,
-                                      columnas=["Cliente", "Fecha", "Monto (RD$)",
+                                      columnas=["Cliente", "Fecha", "Monto",
                                                 "Concepto", "Estado"],
                                       anchos=[2.2, 1.1, 1.2, 2.4, 1.0],
                                       badge_col=4, acciones=True)
@@ -1545,8 +1553,9 @@ class PaginaHistorial(ctk.CTkFrame):
         for r in pagos:
             estado_visible = ESTADOS_TEXTO.get(logic.estado_real(r),
                                                logic.estado_real(r).capitalize())
-            filas.append((r["id"], [r["nombre"], r["fecha"],
-                                    f"{r['monto']:,.2f}", r["concepto"],
+            filas.append((r["id"], [r["nombre"],
+                                    logic.formatear_fecha(r["fecha"]),
+                                    fmt_dinero(r["monto"]), r["concepto"],
                                     estado_visible]))
         self.tabla.cargar(filas)
         self.lbl_contador.configure(text=f"{len(filas)} registro(s)")
@@ -1631,7 +1640,7 @@ class PaginaReportes(ctk.CTkFrame):
                                     font=FONT_SMALL, text_color=C_SUB)
         self.lbl_top.pack(anchor="w", padx=18, pady=(8, 0))
         self.tabla = TablaProfesional(self,
-                                      columnas=["Cliente", "Pagos", "Total (RD$)"],
+                                      columnas=["Cliente", "Pagos", "Total"],
                                       anchos=[2.4, 0.8, 1.2])
         self.tabla.pack(fill="both", expand=True, padx=16, pady=(4, 14))
         self.refrescar()
@@ -1653,15 +1662,20 @@ class PaginaReportes(ctk.CTkFrame):
     def refrescar(self):
         desde, hasta = self._rango()
         totales = logic.totales_periodo(desde, hasta)
-        self.kpis["pagados"].configure(text=f"{totales['n_pagados']:,}")
+        self.kpis["pagados"].configure(
+            text=logic.formatear_numero(totales["n_pagados"], 0))
         self.kpis["total_pagados"].configure(text=fmt_dinero(totales["total_pagados"]))
-        self.kpis["pendientes"].configure(text=f"{totales['n_pendientes']:,}")
-        self.kpis["vencidos"].configure(text=f"{totales['n_vencidos']:,}")
+        self.kpis["pendientes"].configure(
+            text=logic.formatear_numero(totales["n_pendientes"], 0))
+        self.kpis["vencidos"].configure(
+            text=logic.formatear_numero(totales["n_vencidos"], 0))
         ventas = database.resumen_ventas(desde, hasta)
-        self.kpis["ventas"].configure(text=f"{ventas['n_ventas']:,}")
+        self.kpis["ventas"].configure(
+            text=logic.formatear_numero(ventas["n_ventas"], 0))
         self.kpis["ingresos_ventas"].configure(text=fmt_dinero(ventas["ingresos"]))
         top = logic.top_clientes(desde, hasta)
-        filas = [(r["id"], [r["nombre"], str(r["pagos"]), f"{r['total']:,.2f}"])
+        filas = [(r["id"], [r["nombre"], str(r["pagos"]),
+                            fmt_dinero(r["total"])])
                  for r in top]
         self.tabla.cargar(filas)
         self.app.actualizar_todo()
@@ -1755,6 +1769,28 @@ class PaginaConfiguracion(ctk.CTkFrame):
         self.entry_impuesto = ctk.CTkEntry(col3, font=FONT, height=40)
         _estilo_entrada(self.entry_impuesto)
         self.entry_impuesto.pack(fill="x")
+        fila_region = ctk.CTkFrame(interior, fg_color="transparent")
+        fila_region.pack(fill="x", pady=(10, 0))
+        ctk.CTkLabel(fila_region, text="País, moneda y formato",
+                     text_color=C_TEXTO, font=FONT_MED).pack(anchor="w")
+        fila_selector = ctk.CTkFrame(fila_region, fg_color="transparent")
+        fila_selector.pack(fill="x")
+        self.combo_region = ctk.CTkComboBox(
+            fila_selector, values=logic.opciones_regionales(),
+            font=FONT, height=40, width=360)
+        _estilo_combo(self.combo_region)
+        self.combo_region.pack(side="left", fill="x", expand=True,
+                               padx=(0, 8))
+        self.btn_aplicar_region = BotonAccion(
+            fila_selector, "Aplicar", icono="✔", fg_color=C_ACENTO,
+            hover_color=C_ACENTO_H, texto_color="#FFFFFF", altura=40,
+            comando=self.aplicar_region)
+        self.btn_aplicar_region.pack(side="right")
+        ctk.CTkLabel(
+            fila_region,
+            text=("Cambiar de moneda no convierte importes guardados; "
+                  "solo cambia cómo se muestran, incluso en el historial."),
+            text_color=C_AMARILLO, font=FONT_SMALL).pack(anchor="w", pady=(4, 0))
         ctk.CTkLabel(interior, text="Se aplica sobre el neto de cada venta del Punto de Venta (0 = sin impuesto)",
                      text_color=C_SUB, font=FONT_SMALL).pack(anchor="w",
                      pady=(6, 0))
@@ -1817,36 +1853,75 @@ class PaginaConfiguracion(ctk.CTkFrame):
         self.entry_usuario.insert(0, identidad["usuario"])
         self.entry_impuesto.delete(0, "end")
         self.entry_impuesto.insert(0, database.config_obtener("impuesto_pct", "0"))
+        region = logic.obtener_region()
+        self.combo_region.set(f"{region['pais']} ({region['moneda']})")
 
-    def guardar_identidad(self):
+    def _confirmar_region(self, region_nueva):
+        region_actual = logic.obtener_region()
+        moneda_nueva = logic.REGIONES[region_nueva]["moneda"]
+        return (region_actual["moneda"] == moneda_nueva
+                or messagebox.askyesno(
+                    "Cambiar moneda",
+                    f"La moneda cambiará de {region_actual['moneda']} "
+                    f"a {moneda_nueva}.\n\n"
+                    "Los importes existentes no se convertirán; solo "
+                    "cambiará su presentación. ¿Continuar?",
+                    parent=self.winfo_toplevel()))
+
+    def aplicar_region(self):
         try:
-            logic.guardar_identidad(self.entry_empresa.get(), self.entry_usuario.get())
+            region_nueva = logic.region_desde_opcion(self.combo_region.get())
         except logic.ValidationError as e:
             messagebox.showwarning("Datos inválidos", str(e),
                                    parent=self.winfo_toplevel())
             return
-        # Porcentaje de impuesto del POS (0 a 100)
+        if not self._confirmar_region(region_nueva):
+            return
         try:
-            pct = float(self.entry_impuesto.get().replace(",", ".") or 0)
-        except ValueError:
+            logic.guardar_region(region_nueva)
+        except (logic.ValidationError, database.DatabaseError) as e:
+            messagebox.showerror("No se pudo aplicar la región", str(e),
+                                 parent=self.winfo_toplevel())
+            return
+        self.app.actualizar_todo()
+        messagebox.showinfo(
+            "Región aplicada",
+            "El país, la moneda y los formatos regionales ya están aplicados.",
+            parent=self.winfo_toplevel())
+
+    def guardar_identidad(self):
+        try:
+            pct = logic.parsear_numero(self.entry_impuesto.get() or "0")
+            region_nueva = logic.region_desde_opcion(self.combo_region.get())
+        except logic.ValidationError as e:
             messagebox.showwarning("Datos inválidos",
-                                   "El porcentaje de impuesto debe ser un número.",
-                                   parent=self.winfo_toplevel())
+                                   str(e), parent=self.winfo_toplevel())
             return
         if not (0 <= pct <= 100):
             messagebox.showwarning("Datos inválidos",
                                    "El impuesto debe estar entre 0% y 100%.",
                                    parent=self.winfo_toplevel())
             return
+        if not self._confirmar_region(region_nueva):
+            return
+        try:
+            logic.guardar_identidad(self.entry_empresa.get(),
+                                    self.entry_usuario.get())
+        except logic.ValidationError as e:
+            messagebox.showwarning("Datos inválidos", str(e),
+                                   parent=self.winfo_toplevel())
+            return
         database.config_guardar("impuesto_pct", str(round(pct, 2)))
+        logic.guardar_region(region_nueva)
         self.app.refrescar_sidebar()
+        self.app.actualizar_todo()
         messagebox.showinfo("Éxito", "Identidad y ajustes actualizados.",
                             parent=self.winfo_toplevel())
 
     def respaldo(self):
         try:
             ruta = logic.respaldar_base_de_datos()
-        except OSError as e:
+        except (OSError, database.DatabaseError) as e:
             messagebox.showerror("Error de respaldo", str(e),
                                  parent=self.winfo_toplevel())
             return
@@ -1891,11 +1966,12 @@ class FormularioProducto(VentanaModal):
             self.combo.set(datos.get("categoria", "General"))
         self.combo.pack(fill="x")
 
+        moneda = logic.codigo_moneda()
         descripciones = {
             "nombre": "Nombre del producto",
             "codigo": "Código único (no se puede repetir)",
-            "precio_compra": "Precio de compra en RD$",
-            "precio_venta": "Precio de venta en RD$ (≥ precio de compra)",
+            "precio_compra": f"Precio de compra en {moneda}",
+            "precio_venta": f"Precio de venta en {moneda} (≥ precio de compra)",
             "cantidad": "Unidades iniciales en el almacén",
             "stock_minimo": "Alerta cuando el stock llegue a este número",
             "descripcion": "Detalle opcional del producto",
@@ -1903,8 +1979,8 @@ class FormularioProducto(VentanaModal):
         for clave, etiqueta, placeholder in [
             ("nombre", "Nombre", "Ej. Tornillo M8"),
             ("codigo", "Código", "Ej. TOR-008"),
-            ("precio_compra", "Precio de compra (RD$)", "Ej. 12.50"),
-            ("precio_venta", "Precio de venta (RD$)", "Ej. 18.00"),
+            ("precio_compra", "Precio de compra", f"Ej. {logic.formatear_numero(12.5)}"),
+            ("precio_venta", "Precio de venta", f"Ej. {logic.formatear_numero(18)}"),
             ("cantidad", "Cantidad inicial", "Ej. 100"),
             ("stock_minimo", "Stock mínimo", "Ej. 20"),
             ("descripcion", "Descripción (opcional)",
@@ -2175,7 +2251,7 @@ class PaginaInventario(ctk.CTkFrame):
             self.alerta.configure(text="✔  Sin alertas de stock",
                                   text_color=C_VERDE)
 
-        movs = [(m["id"], [m["fecha"], m["nombre"],
+        movs = [(m["id"], [logic.formatear_fecha(m["fecha"]), m["nombre"],
                            "Entrada" if m["tipo"] == "entrada" else "Salida",
                            str(m["cantidad"]), m["descripcion"] or "—"])
                 for m in database.listar_movimientos(limite=10)]
@@ -2410,7 +2486,7 @@ class PaginaPOS(ctk.CTkFrame):
                      text_color=C_SUB).pack(side="left", padx=(6, 0))
         self.entrada_recibido = ctk.CTkEntry(fila_desc, font=FONT_SMALL,
                                              width=100, height=32,
-                                             placeholder_text="Recibido RD$")
+                                             placeholder_text="Recibido")
         _estilo_entrada(self.entrada_recibido)
         self.entrada_recibido.pack(side="right")
         self.entrada_recibido.bind("<KeyRelease>", lambda e: self._actualizar_cambio())
@@ -2556,8 +2632,8 @@ class PaginaPOS(ctk.CTkFrame):
                        for d in self._carrito.values())
         imp_pct = logic.obtener_impuesto_pct()
         try:
-            pct = float(self.entrada_descuento.get().replace(",", ".") or 0)
-        except ValueError:
+            pct = logic.parsear_numero(self.entrada_descuento.get() or "0")
+        except logic.ValidationError:
             pct = 0.0
         if not (0 <= pct <= 100):
             pct = 0.0
@@ -2582,8 +2658,8 @@ class PaginaPOS(ctk.CTkFrame):
                            for d in self._carrito.values())
             imp_pct = logic.obtener_impuesto_pct()
             try:
-                pct = float(self.entrada_descuento.get().replace(",", ".") or 0)
-            except ValueError:
+                pct = logic.parsear_numero(self.entrada_descuento.get() or "0")
+            except logic.ValidationError:
                 pct = 0.0
             if not (0 <= pct <= 100):
                 pct = 0.0
@@ -2593,8 +2669,8 @@ class PaginaPOS(ctk.CTkFrame):
             self.lbl_cambio.configure(text="")
             return
         try:
-            recibido = float(self.entrada_recibido.get().replace(",", ".") or 0)
-        except ValueError:
+            recibido = logic.parsear_numero(self.entrada_recibido.get() or "0")
+        except logic.ValidationError:
             recibido = 0.0
         if recibido <= 0:
             self.lbl_cambio.configure(text="")
@@ -2694,12 +2770,14 @@ class PaginaPOS(ctk.CTkFrame):
     def _imprimir(self, id_venta):
         try:
             ruta = logic.imprimir_comprobante(id_venta)
-        except (logic.ValidationError, database.DatabaseError) as e:
+        except (logic.ValidationError, database.DatabaseError, OSError) as e:
             messagebox.showerror("Error al imprimir", str(e),
                                  parent=self.winfo_toplevel())
             return
         messagebox.showinfo("Comprobante",
-                            f"Comprobante enviado a la impresora.\n\nArchivo:\n{ruta}",
+                            "Comprobante PDF abierto.\n"
+                            "Para imprimirlo, usa Ctrl+P.\n\n"
+                            f"Archivo:\n{ruta}",
                             parent=self.winfo_toplevel())
 
 
@@ -2740,7 +2818,9 @@ class VentanaDetalleVenta(ctk.CTkToplevel):
                              text_color="#FFFFFF", corner_radius=8,
                              font=("Segoe UI", 11, "bold"), width=70)
         badge.pack(side="right")
-        ctk.CTkLabel(interior, text=f"{venta['fecha']}  {venta['hora']}",
+        ctk.CTkLabel(
+            interior,
+            text=f"{logic.formatear_fecha(venta['fecha'])}  {venta['hora']}",
                      font=FONT_SMALL, text_color=C_SUB).pack(side="right",
                      padx=(0, 10))
 
@@ -2819,11 +2899,13 @@ class VentanaDetalleVenta(ctk.CTkToplevel):
     def imprimir(self):
         try:
             ruta = logic.imprimir_comprobante(self.id_venta)
-        except (logic.ValidationError, database.DatabaseError) as e:
+        except (logic.ValidationError, database.DatabaseError, OSError) as e:
             messagebox.showerror("Error al imprimir", str(e), parent=self)
             return
         messagebox.showinfo("Comprobante",
-                            f"Comprobante enviado a la impresora.\n\nArchivo:\n{ruta}",
+                            "Comprobante PDF abierto.\n"
+                            "Para imprimirlo, usa Ctrl+P.\n\n"
+                            f"Archivo:\n{ruta}",
                             parent=self)
 
     def destroy(self):
@@ -2942,7 +3024,8 @@ class PaginaVentas(ctk.CTkFrame):
         """Recarga KPIs del mes y el historial con los filtros activos."""
         hoy = logic.fecha_hoy()
         ventas_mes = database.resumen_ventas(f"{hoy[:7]}-01", hoy)
-        self.kpis["ventas_mes"].configure(text=f"{ventas_mes['n_ventas']:,}")
+        self.kpis["ventas_mes"].configure(
+            text=logic.formatear_numero(ventas_mes["n_ventas"], 0))
         self.kpis["ingresos_mes"].configure(text=fmt_dinero(ventas_mes["ingresos"]))
         query = self.busqueda.get().strip()
         solo_activas = self.combo_filtro.get() == "Solo activas"
@@ -2958,7 +3041,8 @@ class PaginaVentas(ctk.CTkFrame):
         filas = [(v["id"], [v["factura"], v["cliente_nombre"],
                             logic.METODOS_PAGO_ES.get(v["metodo_pago"],
                                                       v["metodo_pago"]),
-                            v["fecha"], fmt_dinero(v["total"]),
+                            logic.formatear_fecha(v["fecha"]),
+                            fmt_dinero(v["total"]),
                             "Anulada" if v["anulada"] else "Activa"])
                  for v in ventas]
         self.tabla.cargar(filas)
@@ -3036,6 +3120,15 @@ class PaginaCaja(ctk.CTkFrame):
                                    fg_color=C_PANEL2, altura=36,
                                    comando=self.refrescar)
         self.btn_act.pack(side="left")
+        self.btn_cierre = BotonAccion(
+            fila, "Cerrar día", icono="🔒", fg_color=C_ACENTO,
+            hover_color=C_ACENTO_H, texto_color="#FFFFFF", altura=36,
+            comando=self.cerrar_dia)
+        self.btn_cierre.pack(side="left", padx=(8, 0))
+
+        self.lbl_cierre = ctk.CTkLabel(
+            self, text="", font=FONT_SMALL, text_color=C_SUB, anchor="w")
+        self.lbl_cierre.pack(fill="x", padx=20, pady=(0, 8))
 
         # ------- KPIs del período
         caja_kpis = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
@@ -3075,6 +3168,53 @@ class PaginaCaja(ctk.CTkFrame):
         hoy = datetime.date.today()
         return hoy.replace(day=1).isoformat(), hoy.isoformat()
 
+    def cerrar_dia(self):
+        """Cuenta el efectivo y guarda el cierre del día actual."""
+        hoy = logic.fecha_hoy()
+        cierre_existente = logic.obtener_cierre_caja(hoy)
+        if cierre_existente:
+            messagebox.showinfo(
+                "Caja cerrada",
+                f"La caja del {logic.formatear_fecha(hoy)} ya fue cerrada por "
+                f"{cierre_existente['usuario']}.\n"
+                f"Diferencia: {fmt_diferencia(cierre_existente['diferencia'])}",
+                parent=self.winfo_toplevel())
+            return
+
+        resumen = database.resumen_caja(hoy, hoy)
+        esperado = resumen["por_metodo"].get("efectivo", 0)
+        contado = simpledialog.askstring(
+            "Cierre de caja",
+            f"Efectivo esperado: {fmt_dinero(esperado)}\n"
+            "Introduce el efectivo contado (solo el monto):",
+            initialvalue=logic.formatear_numero(esperado),
+            parent=self.winfo_toplevel())
+        if contado is None:
+            return
+        if not messagebox.askyesno(
+                "Confirmar cierre",
+                f"El efectivo esperado es {fmt_dinero(esperado)}.\n"
+                f"¿Guardar el monto {contado} como efectivo contado?",
+                parent=self.winfo_toplevel()):
+            return
+        try:
+            cierre = logic.cerrar_caja(contado, hoy)
+        except (logic.ValidationError, database.DatabaseError, OSError) as e:
+            messagebox.showerror("No se pudo cerrar la caja", str(e),
+                                 parent=self.winfo_toplevel())
+            return
+        self.refrescar()
+        messagebox.showinfo(
+            "Cierre de caja guardado",
+            f"Fecha: {logic.formatear_fecha(cierre['fecha'])}\n"
+            f"Ingresos totales: {fmt_dinero(cierre['ingresos_totales'])}\n"
+            f"Efectivo esperado: {fmt_dinero(cierre['efectivo_esperado'])}\n"
+            f"Efectivo contado: {fmt_dinero(cierre['efectivo_contado'])}\n"
+            f"Diferencia: {fmt_diferencia(cierre['diferencia'])}\n"
+            f"Transferencias: {fmt_dinero(cierre['transferencia'])}\n"
+            f"Tarjeta: {fmt_dinero(cierre['tarjeta'])}",
+            parent=self.winfo_toplevel())
+
     def refrescar(self):
         """Recarga el resumen de caja y la lista de movimientos filtrada."""
         desde, hasta = self._rango()
@@ -3083,14 +3223,15 @@ class PaginaCaja(ctk.CTkFrame):
         metodo = mapa.get(self.combo_metodo.get())
         resumen = database.resumen_caja(desde, hasta)
         self.kpis["ingresos"].configure(text=fmt_dinero(resumen["total"]))
-        self.kpis["movimientos"].configure(text=f"{resumen['movimientos']:,}")
+        self.kpis["movimientos"].configure(
+            text=logic.formatear_numero(resumen["movimientos"], 0))
         self.kpis["efectivo"].configure(
             text=fmt_dinero(resumen["por_metodo"].get("efectivo", 0)))
         self.kpis["tarjeta"].configure(
             text=fmt_dinero(resumen["por_metodo"].get("tarjeta", 0)))
         movimientos = database.listar_caja(desde=desde, hasta=hasta,
                                            metodo=metodo)
-        filas = [(m["id"], [m["fecha"], m["hora"],
+        filas = [(m["id"], [logic.formatear_fecha(m["fecha"]), m["hora"],
                             logic.METODOS_PAGO_ES.get(m["metodo_pago"],
                                                       m["metodo_pago"]),
                             fmt_dinero(m["monto"]),
@@ -3098,6 +3239,22 @@ class PaginaCaja(ctk.CTkFrame):
                             m["detalle"] or "—"])
                  for m in movimientos]
         self.tabla.cargar(filas)
+        hoy = logic.fecha_hoy()
+        cierre = logic.obtener_cierre_caja(hoy)
+        resumen_hoy = database.resumen_caja(hoy, hoy)
+        efectivo_esperado = resumen_hoy["por_metodo"].get("efectivo", 0)
+        if cierre:
+            self.lbl_cierre.configure(
+                text=(f"Cierre de hoy guardado por {cierre['usuario']} · "
+                      f"efectivo esperado {fmt_dinero(cierre['efectivo_esperado'])} · "
+                      f"contado {fmt_dinero(cierre['efectivo_contado'])} · "
+                      f"diferencia {fmt_diferencia(cierre['diferencia'])}"),
+                text_color=C_VERDE if cierre["diferencia"] == 0 else C_AMARILLO)
+        else:
+            self.lbl_cierre.configure(
+                text=(f"Cierre de hoy pendiente · "
+                      f"efectivo esperado {fmt_dinero(efectivo_esperado)}"),
+                text_color=C_AMARILLO)
 
 
 # ------------------------------------------------------------------ SIDEBAR
@@ -3290,12 +3447,14 @@ class VentanaResultados(ctk.CTkToplevel):
             return
         for cli in clientes:
             detalle = (f"{cli['telefono'] or 'sin teléfono'}  ·  "
-                       f"registrado el {cli['fecha_registro']}")
+                       f"registrado el "
+                       f"{logic.formatear_fecha(cli['fecha_registro'])}")
             self._fila(caja, "👥", cli["nombre"], detalle,
                        lambda c=cli: self._ir_cliente(c))
         for pag in pagos:
             estado = logic.estado_real(pag)
-            detalle = (f"{pag['fecha']}  ·  {fmt_dinero(pag['monto'])}  ·  "
+            detalle = (f"{logic.formatear_fecha(pag['fecha'])}  ·  "
+                       f"{fmt_dinero(pag['monto'])}  ·  "
                        f"{ESTADOS_TEXTO.get(estado, estado.capitalize())}")
             self._fila(caja, "💳", pag["nombre"], detalle,
                        lambda p=pag: self._ir_pago(p))
@@ -3329,7 +3488,7 @@ class VentanaResultados(ctk.CTkToplevel):
         self.app.mostrar("historial")
         messagebox.showinfo(
             "Pago encontrado",
-            f"{pago['nombre']}\nFecha: {pago['fecha']}\n"
+            f"{pago['nombre']}\nFecha: {logic.formatear_fecha(pago['fecha'])}\n"
             f"Monto: {fmt_dinero(pago['monto'])}\n"
             f"Concepto: {pago['concepto']}\n"
             f"Estado: {ESTADOS_TEXTO.get(estado, estado.capitalize())}\n\n"

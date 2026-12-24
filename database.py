@@ -135,6 +135,20 @@ CREATE TABLE IF NOT EXISTS caja (
 );
 CREATE INDEX IF NOT EXISTS idx_caja_fecha ON caja(fecha);
 CREATE INDEX IF NOT EXISTS idx_caja_metodo ON caja(metodo_pago);
+
+CREATE TABLE IF NOT EXISTS cierres_caja (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    fecha              TEXT NOT NULL UNIQUE,
+    ingresos_totales   REAL NOT NULL CHECK (ingresos_totales >= 0),
+    efectivo_esperado  REAL NOT NULL CHECK (efectivo_esperado >= 0),
+    transferencia      REAL NOT NULL CHECK (transferencia >= 0),
+    tarjeta            REAL NOT NULL CHECK (tarjeta >= 0),
+    efectivo_contado   REAL NOT NULL CHECK (efectivo_contado >= 0),
+    diferencia         REAL NOT NULL,
+    movimientos        INTEGER NOT NULL CHECK (movimientos >= 0),
+    usuario            TEXT NOT NULL,
+    cerrado_en         TEXT NOT NULL
+);
 """
 
 # Valores por defecto de la configuración del sistema
@@ -142,6 +156,7 @@ _CONFIG_DEFECTOS = {
     "empresa": "Mi Empresa",
     "usuario": "Administrador",
     "impuesto_pct": "0",
+    "region": "es_DO",
 }
 
 
@@ -1247,6 +1262,71 @@ def resumen_caja(desde=None, hasta=None):
             por_metodo[f["metodo_pago"]] = f["total"]
         return {"total": fila["total"], "movimientos": fila["n"],
                 "por_metodo": por_metodo}
+    finally:
+        conn.close()
+
+
+def obtener_cierre_caja(fecha):
+    """Devuelve el cierre de caja de una fecha, si ya existe."""
+    conn = conectar()
+    try:
+        return conn.execute(
+            "SELECT id, fecha, ingresos_totales, efectivo_esperado, "
+            "transferencia, tarjeta, efectivo_contado, diferencia, "
+            "movimientos, usuario, cerrado_en "
+            "FROM cierres_caja WHERE fecha = ?",
+            (fecha,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def cerrar_caja(fecha, efectivo_contado, usuario):
+    """Guarda una sola instantánea de cierre por día."""
+    conn = conectar()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        totales = conn.execute(
+            "SELECT COALESCE(SUM(monto), 0) AS ingresos_totales, "
+            "COALESCE(SUM(CASE WHEN metodo_pago = 'efectivo' THEN monto "
+            "ELSE 0 END), 0) AS efectivo, "
+            "COALESCE(SUM(CASE WHEN metodo_pago = 'transferencia' THEN monto "
+            "ELSE 0 END), 0) AS transferencia, "
+            "COALESCE(SUM(CASE WHEN metodo_pago = 'tarjeta' THEN monto "
+            "ELSE 0 END), 0) AS tarjeta, COUNT(*) AS movimientos "
+            "FROM caja WHERE fecha = ?",
+            (fecha,),
+        ).fetchone()
+        diferencia = round(efectivo_contado - totales["efectivo"], 2)
+        conn.execute(
+            "INSERT INTO cierres_caja "
+            "(fecha, ingresos_totales, efectivo_esperado, transferencia, "
+            "tarjeta, efectivo_contado, diferencia, movimientos, usuario, "
+            "cerrado_en) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (fecha, totales["ingresos_totales"], totales["efectivo"],
+             totales["transferencia"], totales["tarjeta"], efectivo_contado,
+             diferencia, totales["movimientos"], usuario,
+             datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        cierre = conn.execute(
+            "SELECT id, fecha, ingresos_totales, efectivo_esperado, "
+            "transferencia, tarjeta, efectivo_contado, diferencia, "
+            "movimientos, usuario, cerrado_en "
+            "FROM cierres_caja WHERE fecha = ?",
+            (fecha,),
+        ).fetchone()
+        conn.commit()
+        return cierre
+    except sqlite3.IntegrityError as e:
+        conn.rollback()
+        if conn.execute(
+                "SELECT 1 FROM cierres_caja WHERE fecha = ?", (fecha,)
+        ).fetchone():
+            raise DatabaseError(f"La caja del {fecha} ya fue cerrada.") from e
+        raise DatabaseError(f"No se pudo cerrar la caja: {e}") from e
+    except sqlite3.Error as e:
+        conn.rollback()
+        raise DatabaseError(f"No se pudo cerrar la caja: {e}") from e
     finally:
         conn.close()
 
