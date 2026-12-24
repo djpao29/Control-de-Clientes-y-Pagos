@@ -622,8 +622,20 @@ def validar_descuento(texto):
     return round(pct, 2)
 
 
-def calcular_venta(items, descuento_pct):
-    """Calcula líneas, subtotal, descuento y total del carrito.
+def obtener_impuesto_pct():
+    """Porcentaje de impuesto configurado (0 por defecto)."""
+    texto = database.config_obtener("impuesto_pct", "0")
+    try:
+        pct = float(str(texto).replace(",", ".").strip() or 0)
+    except ValueError:
+        pct = 0.0
+    if not (0 <= pct <= 100):
+        pct = 0.0
+    return round(pct, 2)
+
+
+def calcular_venta(items, descuento_pct, impuesto_pct=0):
+    """Calcula líneas, subtotal, descuento, impuesto y total del carrito.
 
     items: lista de dicts {'producto': fila, 'cantidad': int}.
     """
@@ -647,9 +659,11 @@ def calcular_venta(items, descuento_pct):
     if subtotal <= 0:
         raise ValidationError("El total de la venta debe ser mayor que cero.")
     descuento = round(subtotal * descuento_pct / 100, 2)
-    total = round(subtotal - descuento, 2)
+    neto = round(subtotal - descuento, 2)
+    impuesto = round(neto * impuesto_pct / 100, 2)
+    total = round(neto + impuesto, 2)
     return {"lineas": lineas, "subtotal": subtotal,
-            "descuento": descuento, "total": total}
+            "descuento": descuento, "impuesto": impuesto, "total": total}
 
 
 def validar_recibido(total, texto):
@@ -668,22 +682,43 @@ def validar_recibido(total, texto):
 
 
 def confirmar_venta(cliente_id, cliente_nombre, metodo_pago,
-                    descuento_pct, items, recibido_texto=""):
+                    descuento_pct, items, recibido_texto="", impuesto_pct=None):
     """Valida y registra una venta completa en una sola transacción.
 
     - cliente_id None -> se usa el nombre indicado (p. ej. 'Cliente ocasional').
-    - En efectivo se exige el monto recibido y se calcula el cambio.
-    - Descuenta el inventario y registra los movimientos de salida.
+    - En efectivo se calcula el cambio; si se recibe menos que el total se
+      trata como pago parcial y, con cliente registrado, se genera la cuenta
+      por cobrar automáticamente (venta a crédito). Cliente ocasional debe
+      pagar completo.
+    - El impuesto se toma de la configuración si no se indica.
+    - Descuenta el inventario, registra los movimientos de salida y el cobro
+      en la caja.
     Devuelve la venta creada (con su factura asignada).
     """
     metodo_pago = validar_metodo_pago(metodo_pago)
     descuento_pct = validar_descuento(descuento_pct)
+    if impuesto_pct is None:
+        impuesto_pct = obtener_impuesto_pct()
     nombre = cliente_nombre.strip() or CLIENTE_OCASIONAL
     if len(nombre) > 80:
         raise ValidationError("El nombre del cliente no puede superar los 80 caracteres.")
-    calculo = calcular_venta(items, descuento_pct)
+    calculo = calcular_venta(items, descuento_pct, impuesto_pct)
     if metodo_pago == "efectivo":
-        recibido, cambio = validar_recibido(calculo["total"], recibido_texto)
+        try:
+            recibido = float(str(recibido_texto).replace(",", ".").strip())
+        except ValueError:
+            raise ValidationError("El monto recibido debe ser un número válido.")
+        if recibido < 0:
+            raise ValidationError("El monto recibido no puede ser negativo.")
+        recibido = round(recibido, 2)
+        if recibido + 0.005 < calculo["total"]:
+            if cliente_id is None:
+                raise ValidationError(
+                    "El pago parcial (venta a crédito) requiere un cliente "
+                    "registrado; para el cliente ocasional el pago debe ser completo.")
+            cambio = 0.0
+        else:
+            cambio = round(recibido - calculo["total"], 2)
     else:
         recibido, cambio = calculo["total"], 0.0
     datos_db = [{"producto_id": linea["producto_id"],
@@ -693,7 +728,8 @@ def confirmar_venta(cliente_id, cliente_nombre, metodo_pago,
         venta = database.crear_venta(cliente_id, nombre, metodo_pago,
                                      calculo["subtotal"], calculo["descuento"],
                                      calculo["total"], recibido, cambio,
-                                     datos_db)
+                                     datos_db,
+                                     impuesto=calculo["impuesto"])
     except database.DatabaseError as e:
         raise ValidationError(str(e)) from e
     return venta
@@ -736,10 +772,17 @@ def generar_comprobante(id_venta):
     lineas.append(f"{'Subtotal':<{ancho - 12}}RD$ {venta['subtotal']:>10,.2f}")
     if venta["descuento"]:
         lineas.append(f"{'Descuento':<{ancho - 12}}RD$ {venta['descuento']:>10,.2f}")
+    if venta["impuesto"]:
+        lineas.append(f"{'Impuesto':<{ancho - 12}}RD$ {venta['impuesto']:>10,.2f}")
     lineas.append(f"{'TOTAL':<{ancho - 12}}RD$ {venta['total']:>10,.2f}")
     if venta["metodo_pago"] == "efectivo":
         lineas.append(f"{'Recibido':<{ancho - 12}}RD$ {venta['monto_recibido']:>10,.2f}")
         lineas.append(f"{'Cambio':<{ancho - 12}}RD$ {venta['cambio']:>10,.2f}")
+        pendiente = round(venta["total"] - venta["monto_recibido"], 2)
+        if pendiente > 0:
+            lineas.append(f"{'Pendiente (crédito)':<{ancho - 12}}"
+                          f"RD$ {pendiente:>10,.2f}")
+            lineas.append("Quedará como cuenta por cobrar del cliente.")
     lineas.append("=" * ancho)
     lineas.append("¡Gracias por su compra!")
     ruta = _nombre_archivo(f"comprobante_{venta['factura']}", ".txt")

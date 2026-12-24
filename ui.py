@@ -48,6 +48,7 @@ ICONOS_NAV = {
     "inventario": "📦",
     "pos": "🛒",
     "ventas": "🧾",
+    "caja": "🪙",
     "reportes": "📈",
     "configuracion": "⚙",
 }
@@ -1732,6 +1733,16 @@ class PaginaConfiguracion(ctk.CTkFrame):
         self.entry_usuario = ctk.CTkEntry(col2, font=FONT, height=40)
         _estilo_entrada(self.entry_usuario)
         self.entry_usuario.pack(fill="x")
+        col3 = ctk.CTkFrame(fila, fg_color="transparent")
+        col3.pack(side="left", expand=True, fill="x", padx=(12, 0))
+        ctk.CTkLabel(col3, text="Porcentaje de impuesto (%)", text_color=C_TEXTO,
+                     font=FONT_MED).pack(anchor="w")
+        self.entry_impuesto = ctk.CTkEntry(col3, font=FONT, height=40)
+        _estilo_entrada(self.entry_impuesto)
+        self.entry_impuesto.pack(fill="x")
+        ctk.CTkLabel(interior, text="Se aplica sobre el neto de cada venta del Punto de Venta (0 = sin impuesto)",
+                     text_color=C_SUB, font=FONT_SMALL).pack(anchor="w",
+                     pady=(6, 0))
         guardar_boton = ctk.CTkFrame(interior, fg_color="transparent")
         guardar_boton.pack(anchor="e", pady=(10, 0))
         self.btn_guardar = BotonAccion(guardar_boton, "Guardar cambios",
@@ -1789,6 +1800,8 @@ class PaginaConfiguracion(ctk.CTkFrame):
         self.entry_usuario.delete(0, "end")
         self.entry_empresa.insert(0, identidad["empresa"])
         self.entry_usuario.insert(0, identidad["usuario"])
+        self.entry_impuesto.delete(0, "end")
+        self.entry_impuesto.insert(0, database.config_obtener("impuesto_pct", "0"))
 
     def guardar_identidad(self):
         try:
@@ -1797,8 +1810,22 @@ class PaginaConfiguracion(ctk.CTkFrame):
             messagebox.showwarning("Datos inválidos", str(e),
                                    parent=self.winfo_toplevel())
             return
+        # Porcentaje de impuesto del POS (0 a 100)
+        try:
+            pct = float(self.entry_impuesto.get().replace(",", ".") or 0)
+        except ValueError:
+            messagebox.showwarning("Datos inválidos",
+                                   "El porcentaje de impuesto debe ser un número.",
+                                   parent=self.winfo_toplevel())
+            return
+        if not (0 <= pct <= 100):
+            messagebox.showwarning("Datos inválidos",
+                                   "El impuesto debe estar entre 0% y 100%.",
+                                   parent=self.winfo_toplevel())
+            return
+        database.config_guardar("impuesto_pct", str(round(pct, 2)))
         self.app.refrescar_sidebar()
-        messagebox.showinfo("Éxito", "Identidad actualizada.",
+        messagebox.showinfo("Éxito", "Identidad y ajustes actualizados.",
                             parent=self.winfo_toplevel())
 
     def respaldo(self):
@@ -2263,6 +2290,18 @@ class PaginaPOS(ctk.CTkFrame):
                      text_color=C_SUB, font=FONT_SMALL).pack(anchor="w")
         controles = ctk.CTkFrame(cabecera, fg_color="transparent")
         controles.pack(side="right", padx=14, pady=12)
+        # ------- Escáner de código de barras (lector tecladado: código + Enter)
+        fila_esc = ctk.CTkFrame(controles, fg_color="transparent")
+        fila_esc.pack(fill="x", pady=(0, 8))
+        self.entrada_escanner = ctk.CTkEntry(fila_esc, font=FONT_SMALL,
+                                             width=280, height=32,
+                                             placeholder_text="📷  Escanear código de barras…")
+        _estilo_entrada(self.entrada_escanner)
+        self.entrada_escanner.pack()
+        self.entrada_escanner.bind("<Return>", lambda e: self._escanear())
+        self.lbl_scan = ctk.CTkLabel(fila_esc, text="", font=FONT_SMALL,
+                                     text_color=C_VERDE, anchor="w")
+        self.lbl_scan.pack(fill="x", pady=(2, 0))
         self.busqueda = ctk.CTkEntry(controles, font=FONT, width=280, height=36,
                                      placeholder_text="🔍  Nombre o código...")
         _estilo_entrada(self.busqueda)
@@ -2312,6 +2351,9 @@ class PaginaPOS(ctk.CTkFrame):
         self.lbl_descuento = ctk.CTkLabel(fila1, text="", font=FONT_SMALL,
                                           text_color=C_SUB, anchor="w")
         self.lbl_descuento.pack(side="right")
+        self.lbl_impuesto = ctk.CTkLabel(fila1, text="", font=FONT_SMALL,
+                                         text_color=C_SUB, anchor="w")
+        self.lbl_impuesto.pack(side="right", padx=(0, 8))
         fila2 = ctk.CTkFrame(panel, fg_color="transparent")
         fila2.pack(fill="x", padx=12)
         self.lbl_total = ctk.CTkLabel(fila2, text="TOTAL: —", font=FONT_CIFRA,
@@ -2493,9 +2535,10 @@ class PaginaPOS(ctk.CTkFrame):
                               command=lambda k=id_prod: self._quitar(k)).pack(
                     side="right", padx=(4, 8))
 
-        # ------- Totales en vivo
+        # ------- Totales en vivo (con impuesto configurado)
         subtotal = sum(d["producto"]["precio_venta"] * d["cantidad"]
                        for d in self._carrito.values())
+        imp_pct = logic.obtener_impuesto_pct()
         try:
             pct = float(self.entrada_descuento.get().replace(",", ".") or 0)
         except ValueError:
@@ -2503,26 +2546,33 @@ class PaginaPOS(ctk.CTkFrame):
         if not (0 <= pct <= 100):
             pct = 0.0
         descuento = round(subtotal * pct / 100, 2)
-        total = round(subtotal - descuento, 2)
+        neto = round(subtotal - descuento, 2)
+        impuesto = round(neto * imp_pct / 100, 2)
+        total = round(neto + impuesto, 2)
         self.lbl_subtotal.configure(text=f"Subtotal: {fmt_dinero(subtotal)}")
         self.lbl_descuento.configure(
             text=f"Descuento: {fmt_dinero(descuento)}" if descuento > 0 else "")
+        self.lbl_impuesto.configure(
+            text=(f"Impuesto ({imp_pct:g}%): {fmt_dinero(impuesto)}"
+                  if impuesto > 0 else ""))
         self.lbl_total.configure(
             text=f"TOTAL: {fmt_dinero(total)}" if total > 0 else "TOTAL: —")
         self._actualizar_cambio(total)
 
     def _actualizar_cambio(self, total=None):
-        """Muestra el cambio en vivo cuando el método es efectivo."""
+        """Muestra el cambio en vivo para efectivo o el aviso de pago parcial."""
         if total is None:
             subtotal = sum(d["producto"]["precio_venta"] * d["cantidad"]
                            for d in self._carrito.values())
+            imp_pct = logic.obtener_impuesto_pct()
             try:
                 pct = float(self.entrada_descuento.get().replace(",", ".") or 0)
             except ValueError:
                 pct = 0.0
             if not (0 <= pct <= 100):
                 pct = 0.0
-            total = round(subtotal * (1 - pct / 100), 2)
+            neto = round(subtotal * (1 - pct / 100), 2)
+            total = round(neto + round(neto * imp_pct / 100, 2), 2)
         if self.combo_metodo.get() != "Efectivo" or total <= 0:
             self.lbl_cambio.configure(text="")
             return
@@ -2533,13 +2583,40 @@ class PaginaPOS(ctk.CTkFrame):
         if recibido <= 0:
             self.lbl_cambio.configure(text="")
         elif recibido < total:
-            self.lbl_cambio.configure(
-                text=f"Faltan {fmt_dinero(round(total - recibido, 2))}",
-                text_color=C_ROJO)
+            nombre = self.combo_cliente.get()
+            if nombre != "Cliente ocasional":
+                self.lbl_cambio.configure(
+                    text=f"Pago parcial — cuenta por cobrar: "
+                         f"{fmt_dinero(round(total - recibido, 2))}",
+                    text_color="#D29922")
+            else:
+                self.lbl_cambio.configure(
+                    text=f"Faltan {fmt_dinero(round(total - recibido, 2))}",
+                    text_color=C_ROJO)
         else:
             self.lbl_cambio.configure(
                 text=f"Cambio: {fmt_dinero(round(recibido - total, 2))}",
                 text_color=C_VERDE)
+
+    def _escanear(self):
+        """Agrega al carrito el producto cuyo código de barras se escaneó."""
+        codigo = self.entrada_escanner.get().strip()
+        if not codigo:
+            return
+        producto = database.buscar_producto_por_codigo(codigo)
+        if producto is None:
+            self.lbl_scan.configure(
+                text=f"✕ No se encontró el código '{codigo}'.",
+                text_color=C_ROJO)
+            return
+        if producto["cantidad"] == 0:
+            self.lbl_scan.configure(
+                text=f"✕ '{producto['nombre']}' está agotado.",
+                text_color=C_ROJO)
+            return
+        self._agregar_por_id(producto["id"])
+        self.lbl_scan.configure(
+            text=f"✔ Escaneado: {producto['nombre']}", text_color=C_VERDE)
 
     # -------------------------------------------------------------- cobro
     def confirmar(self):
@@ -2551,11 +2628,14 @@ class PaginaPOS(ctk.CTkFrame):
         metodo = {"Efectivo": "efectivo",
                   "Transferencia": "transferencia",
                   "Tarjeta": "tarjeta"}[self.combo_metodo.get()]
+        recibido = self.entrada_recibido.get()
+        if metodo == "efectivo" and not recibido.strip():
+            # Con cliente registrado, un campo vacío es venta a crédito al 100%
+            recibido = "0" if cliente_id is not None else ""
         try:
             venta = logic.confirmar_venta(cliente_id, nombre, metodo,
                                           self.entrada_descuento.get(), items,
-                                          self.entrada_recibido.get()
-                                          if metodo == "efectivo" else "")
+                                          recibido if metodo == "efectivo" else "")
         except (logic.ValidationError, database.DatabaseError) as e:
             messagebox.showerror("Venta no completada", str(e),
                                  parent=self.winfo_toplevel())
@@ -2570,6 +2650,10 @@ class PaginaPOS(ctk.CTkFrame):
         if venta["metodo_pago"] == "efectivo":
             mensaje += f"\nRecibido: {fmt_dinero(venta['monto_recibido'])}" \
                        f"\nCambio: {fmt_dinero(venta['cambio'])}"
+        pendiente = round(venta["total"] - venta["monto_recibido"], 2)
+        if pendiente > 0:
+            mensaje += (f"\n\nPendiente por cobrar: {fmt_dinero(pendiente)}"
+                        "\nQuedó registrado en cuentas por cobrar.")
         if messagebox.askyesno("Venta exitosa",
                                mensaje + "\n\n¿Imprimir el comprobante?",
                                parent=self.winfo_toplevel()):
@@ -2674,9 +2758,13 @@ class VentanaDetalleVenta(ctk.CTkToplevel):
 
         tot = ctk.CTkFrame(self, fg_color=C_PANEL2, corner_radius=10)
         tot.pack(fill="x", padx=14, pady=(0, 8))
-        for texto in [f"Subtotal: {fmt_dinero(venta['subtotal'])}",
-                      f"Descuento: {fmt_dinero(venta['descuento'])}",
-                      f"TOTAL: {fmt_dinero(venta['total'])}"]:
+        textos = [f"Subtotal: {fmt_dinero(venta['subtotal'])}"]
+        if venta["descuento"]:
+            textos.append(f"Descuento: {fmt_dinero(venta['descuento'])}")
+        if venta["impuesto"]:
+            textos.append(f"Impuesto: {fmt_dinero(venta['impuesto'])}")
+        textos.append(f"TOTAL: {fmt_dinero(venta['total'])}")
+        for texto in textos:
             ctk.CTkLabel(tot, text=texto, font=FONT_MED,
                          text_color=C_TEXTO, anchor="w").pack(
                 anchor="w", padx=14,
@@ -2686,6 +2774,12 @@ class VentanaDetalleVenta(ctk.CTkToplevel):
                                    f"   ·   Cambio: {fmt_dinero(venta['cambio'])}",
                          font=FONT_SMALL, text_color=C_SUB, anchor="w").pack(
                 anchor="w", padx=14, pady=(2, 6))
+        pendiente = round(venta["total"] - venta["monto_recibido"], 2)
+        if pendiente > 0 and venta["cliente_id"] is not None:
+            ctk.CTkLabel(tot, text=f"Pendiente por cobrar (crédito): "
+                                   f"{fmt_dinero(pendiente)}",
+                         font=FONT_MED, text_color="#D29922",
+                         anchor="w").pack(anchor="w", padx=14, pady=(0, 6))
 
         btns = ctk.CTkFrame(self, fg_color="transparent")
         btns.pack(fill="x", padx=14, pady=(0, 12))
@@ -2730,7 +2824,7 @@ class PaginaVentas(ctk.CTkFrame):
         fila = ctk.CTkFrame(controles, fg_color="transparent")
         fila.pack()
         self.busqueda = ctk.CTkEntry(fila, font=FONT, width=280, height=36,
-                                     placeholder_text="🔍  Buscar por factura o cliente...")
+                                     placeholder_text="🔍  Factura, cliente o producto...")
         _estilo_entrada(self.busqueda)
         self.busqueda.pack(side="left", padx=(0, 8))
         self.busqueda.bind("<KeyRelease>", lambda e: self.refrescar())
@@ -2740,6 +2834,25 @@ class PaginaVentas(ctk.CTkFrame):
         self.combo_filtro.set("Todas")
         self.combo_filtro.configure(command=lambda v: self.refrescar())
         self.combo_filtro.pack(side="left", padx=(0, 8))
+        # ------- Filtro por método de pago
+        self.combo_metodo = ctk.CTkComboBox(fila,
+                                            values=["Todos", "Efectivo",
+                                                    "Transferencia", "Tarjeta"],
+                                            font=FONT, width=120, height=36)
+        _estilo_combo(self.combo_metodo)
+        self.combo_metodo.set("Todos")
+        self.combo_metodo.configure(command=lambda v: self.refrescar())
+        self.combo_metodo.pack(side="left", padx=(0, 8))
+        # ------- Filtro por período
+        self.combo_periodo = ctk.CTkComboBox(fila,
+                                             values=["Todo el historial",
+                                                     "Este mes", "3 meses",
+                                                     "6 meses", "12 meses"],
+                                             font=FONT, width=130, height=36)
+        _estilo_combo(self.combo_periodo)
+        self.combo_periodo.set("Todo el historial")
+        self.combo_periodo.configure(command=lambda v: self.refrescar())
+        self.combo_periodo.pack(side="left", padx=(0, 8))
         self.btn_act = BotonAccion(fila, "Actualizar", icono="🔄",
                                    fg_color=C_PANEL2, altura=36,
                                    comando=self.refrescar)
@@ -2776,16 +2889,40 @@ class PaginaVentas(ctk.CTkFrame):
         valor.pack(padx=14, pady=(2, 10), anchor="w")
         return valor
 
+    def _rango_periodo(self):
+        """Convierte el combo de período en (desde, hasta) en AAAA-MM-DD."""
+        import datetime
+        sel = self.combo_periodo.get()
+        hoy = datetime.date.today()
+        if sel == "Todo el historial":
+            return None, None
+        if sel == "Este mes":
+            return hoy.replace(day=1).isoformat(), hoy.isoformat()
+        n = int(sel.split()[0])
+        y, m = hoy.year, hoy.month
+        m -= (n - 1)
+        while m <= 0:
+            m += 12
+            y -= 1
+        return datetime.date(y, m, 1).isoformat(), hoy.isoformat()
+
     def refrescar(self):
-        """Recarga KPIs del mes y el historial con el filtro activo."""
+        """Recarga KPIs del mes y el historial con los filtros activos."""
         hoy = logic.fecha_hoy()
         ventas_mes = database.resumen_ventas(f"{hoy[:7]}-01", hoy)
         self.kpis["ventas_mes"].configure(text=f"{ventas_mes['n_ventas']:,}")
         self.kpis["ingresos_mes"].configure(text=fmt_dinero(ventas_mes["ingresos"]))
         query = self.busqueda.get().strip()
         solo_activas = self.combo_filtro.get() == "Solo activas"
+        mapa_metodos = {"Efectivo": "efectivo",
+                        "Transferencia": "transferencia",
+                        "Tarjeta": "tarjeta"}
+        metodo = mapa_metodos.get(self.combo_metodo.get())
+        desde, hasta = self._rango_periodo()
         ventas = database.listar_ventas(query=query or None,
-                                        solo_activas=solo_activas)
+                                        solo_activas=solo_activas,
+                                        desde=desde, hasta=hasta,
+                                        metodo=metodo)
         filas = [(v["id"], [v["factura"], v["cliente_nombre"],
                             logic.METODOS_PAGO_ES.get(v["metodo_pago"],
                                                       v["metodo_pago"]),
@@ -2828,6 +2965,110 @@ class PaginaVentas(ctk.CTkFrame):
                             parent=self.winfo_toplevel())
 
 
+class PaginaCaja(ctk.CTkFrame):
+    """Caja del sistema: cada cobro de ventas y pagos de clientes, por método."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+
+        cabecera = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                border_width=1, border_color=C_BORDE)
+        cabecera.pack(fill="x", padx=16, pady=(14, 10))
+        interior = ctk.CTkFrame(cabecera, fg_color="transparent")
+        interior.pack(side="left", padx=18, pady=12)
+        ctk.CTkLabel(interior, text="Caja", font=FONT_TITULO,
+                     text_color=C_TEXTO).pack(anchor="w")
+        ctk.CTkLabel(interior, text="Cobros de ventas y pagos de clientes",
+                     text_color=C_SUB, font=FONT_SMALL).pack(anchor="w")
+        controles = ctk.CTkFrame(cabecera, fg_color="transparent")
+        controles.pack(side="right", padx=14, pady=12)
+        fila = ctk.CTkFrame(controles, fg_color="transparent")
+        fila.pack()
+        self.combo_metodo = ctk.CTkComboBox(fila,
+                                            values=["Todos", "Efectivo",
+                                                    "Transferencia", "Tarjeta"],
+                                            font=FONT, width=120, height=36)
+        _estilo_combo(self.combo_metodo)
+        self.combo_metodo.set("Todos")
+        self.combo_metodo.configure(command=lambda v: self.refrescar())
+        self.combo_metodo.pack(side="left", padx=(0, 8))
+        self.combo_periodo = ctk.CTkComboBox(fila,
+                                             values=["Este mes", "Todo el historial"],
+                                             font=FONT, width=140, height=36)
+        _estilo_combo(self.combo_periodo)
+        self.combo_periodo.set("Este mes")
+        self.combo_periodo.configure(command=lambda v: self.refrescar())
+        self.combo_periodo.pack(side="left", padx=(0, 8))
+        self.btn_act = BotonAccion(fila, "Actualizar", icono="🔄",
+                                   fg_color=C_PANEL2, altura=36,
+                                   comando=self.refrescar)
+        self.btn_act.pack(side="left")
+
+        # ------- KPIs del período
+        caja_kpis = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                 border_width=1, border_color=C_BORDE)
+        caja_kpis.pack(fill="x", padx=16)
+        interior_k = ctk.CTkFrame(caja_kpis, fg_color="transparent")
+        interior_k.pack(fill="x", padx=10, pady=8)
+        self.kpis = {}
+        for clave, titulo in [("ingresos", "Ingresos del período"),
+                              ("movimientos", "Movimientos"),
+                              ("efectivo", "En efectivo"),
+                              ("tarjeta", "En tarjeta")]:
+            self.kpis[clave] = self._kpi(interior_k, clave, titulo)
+
+        self.tabla = TablaProfesional(self,
+                                      columnas=["Fecha", "Hora", "Método",
+                                                "Monto", "Origen", "Detalle"],
+                                      anchos=[1.0, 0.8, 1.2, 1.2, 0.8, 2.6])
+        self.tabla.pack(fill="both", expand=True, padx=16, pady=(4, 14))
+        self.refrescar()
+
+    def _kpi(self, padre, clave, titulo):
+        caja = ctk.CTkFrame(padre, fg_color=C_PANEL2, corner_radius=10,
+                            border_width=1, border_color=C_BORDE)
+        caja.pack(side="left", expand=True, fill="x", padx=(0, 8))
+        ctk.CTkLabel(caja, text=titulo, font=FONT_SMALL,
+                     text_color=C_SUB).pack(padx=14, pady=(10, 0), anchor="w")
+        valor = ctk.CTkLabel(caja, text="—", font=FONT_CIFRA,
+                             text_color=C_TEXTO, anchor="w")
+        valor.pack(padx=14, pady=(2, 10), anchor="w")
+        return valor
+
+    def _rango(self):
+        if self.combo_periodo.get() == "Todo el historial":
+            return None, None
+        import datetime
+        hoy = datetime.date.today()
+        return hoy.replace(day=1).isoformat(), hoy.isoformat()
+
+    def refrescar(self):
+        """Recarga el resumen de caja y la lista de movimientos filtrada."""
+        desde, hasta = self._rango()
+        mapa = {"Efectivo": "efectivo", "Transferencia": "transferencia",
+                "Tarjeta": "tarjeta"}
+        metodo = mapa.get(self.combo_metodo.get())
+        resumen = database.resumen_caja(desde, hasta)
+        self.kpis["ingresos"].configure(text=fmt_dinero(resumen["total"]))
+        self.kpis["movimientos"].configure(text=f"{resumen['movimientos']:,}")
+        self.kpis["efectivo"].configure(
+            text=fmt_dinero(resumen["por_metodo"].get("efectivo", 0)))
+        self.kpis["tarjeta"].configure(
+            text=fmt_dinero(resumen["por_metodo"].get("tarjeta", 0)))
+        movimientos = database.listar_caja(desde=desde, hasta=hasta,
+                                           metodo=metodo)
+        filas = [(m["id"], [m["fecha"], m["hora"],
+                            logic.METODOS_PAGO_ES.get(m["metodo_pago"],
+                                                      m["metodo_pago"]),
+                            fmt_dinero(m["monto"]),
+                            "Pago" if m["origen"] == "pago" else "Venta",
+                            m["detalle"] or "—"])
+                 for m in movimientos]
+        self.tabla.cargar(filas)
+
+
+# ------------------------------------------------------------------ SIDEBAR
 class Sidebar(ctk.CTkFrame):
     """Barra lateral fija: logotipo, perfil del usuario, estado y navegación."""
 
@@ -2923,6 +3164,7 @@ class Sidebar(ctk.CTkFrame):
             ("inventario", "Inventario"),
             ("pos", "Punto de Venta"),
             ("ventas", "Ventas"),
+            ("caja", "Caja"),
             ("reportes", "Reportes"),
             ("configuracion", "Configuración"),
         ]
@@ -3089,6 +3331,7 @@ class App(ctk.CTk):
         self.paginas["inventario"] = PaginaInventario(self.contenido, self)
         self.paginas["pos"] = PaginaPOS(self.contenido, self)
         self.paginas["ventas"] = PaginaVentas(self.contenido, self)
+        self.paginas["caja"] = PaginaCaja(self.contenido, self)
         self.paginas["reportes"] = PaginaReportes(self.contenido, self)
         self.paginas["configuracion"] = PaginaConfiguracion(self.contenido, self)
 
@@ -3113,6 +3356,8 @@ class App(ctk.CTk):
             self.paginas["pos"].refrescar()
         elif destino == "ventas":
             self.paginas["ventas"].refrescar()
+        elif destino == "caja":
+            self.paginas["caja"].refrescar()
         elif destino == "reportes":
             self.paginas["reportes"].refrescar()
         # Configuración se recarga al entrar (identidad puede haber cambiado)

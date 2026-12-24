@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS ventas (
                     ('efectivo', 'transferencia', 'tarjeta')),
     subtotal        REAL NOT NULL CHECK (subtotal > 0),
     descuento       REAL NOT NULL DEFAULT 0 CHECK (descuento >= 0),
+    impuesto        REAL NOT NULL DEFAULT 0 CHECK (impuesto >= 0),
     total           REAL NOT NULL CHECK (total > 0),
     monto_recibido  REAL NOT NULL DEFAULT 0 CHECK (monto_recibido >= 0),
     cambio          REAL NOT NULL DEFAULT 0 CHECK (cambio >= 0),
@@ -99,12 +100,28 @@ CREATE INDEX IF NOT EXISTS idx_ventas_cliente ON ventas(cliente_id);
 CREATE INDEX IF NOT EXISTS idx_ventas_factura ON ventas(factura);
 CREATE INDEX IF NOT EXISTS idx_venta_detalles_venta ON venta_detalles(venta_id);
 CREATE INDEX IF NOT EXISTS idx_venta_detalles_producto ON venta_detalles(producto_id);
+
+CREATE TABLE IF NOT EXISTS caja (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    venta_id    INTEGER REFERENCES ventas(id) ON DELETE SET NULL,
+    fecha       TEXT NOT NULL,
+    hora        TEXT NOT NULL,
+    metodo_pago TEXT NOT NULL CHECK (metodo_pago IN
+                ('efectivo', 'transferencia', 'tarjeta')),
+    monto       REAL NOT NULL CHECK (monto > 0),
+    origen      TEXT NOT NULL DEFAULT 'venta' CHECK (origen IN
+                ('venta', 'pago')),
+    detalle     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_caja_fecha ON caja(fecha);
+CREATE INDEX IF NOT EXISTS idx_caja_metodo ON caja(metodo_pago);
 """
 
 # Valores por defecto de la configuración del sistema
 _CONFIG_DEFECTOS = {
     "empresa": "Mi Empresa",
     "usuario": "Administrador",
+    "impuesto_pct": "0",
 }
 
 
@@ -131,6 +148,7 @@ def inicializar_bd():
             conn.executescript(_SCHEMA)
             _migrar_clientes(conn)
             _migrar_pagos(conn)
+            _migrar_ventas(conn)
             _semillar_configuracion(conn)
             conn.commit()
     except sqlite3.Error as e:
@@ -168,6 +186,15 @@ def _migrar_pagos(conn):
     if "estado" not in columnas:
         conn.execute(
             "ALTER TABLE pagos ADD COLUMN estado TEXT NOT NULL DEFAULT 'pagado'"
+        )
+
+
+def _migrar_ventas(conn):
+    """Añade la columna 'impuesto' a bases creadas con versiones anteriores."""
+    columnas = {fila["name"] for fila in conn.execute("PRAGMA table_info(ventas)")}
+    if "impuesto" not in columnas:
+        conn.execute(
+            "ALTER TABLE ventas ADD COLUMN impuesto REAL NOT NULL DEFAULT 0"
         )
 
 
@@ -360,6 +387,14 @@ def crear_pago(id_cliente, monto, fecha, concepto, estado="pagado"):
             "VALUES (?, ?, ?, ?, ?)",
             (id_cliente, monto, fecha, concepto, estado),
         )
+        # Un pago cobrado entra a la CAJA con su método efectivo por defecto.
+        if estado == "pagado":
+            conn.execute(
+                "INSERT INTO caja (venta_id, fecha, hora, metodo_pago, monto, "
+                "origen, detalle) VALUES (NULL, ?, '00:00:00', 'efectivo', ?, "
+                "'pago', ?)",
+                (fecha, monto, concepto),
+            )
         conn.commit()
     except sqlite3.Error as e:
         raise DatabaseError(f"Error al registrar el pago: {e}") from e
@@ -370,10 +405,23 @@ def crear_pago(id_cliente, monto, fecha, concepto, estado="pagado"):
 def actualizar_pago(id_pago, monto, fecha, concepto, estado="pagado"):
     conn = conectar()
     try:
+        antes = conn.execute(
+            "SELECT estado FROM pagos WHERE id = ?", (id_pago,)
+        ).fetchone()
         conn.execute(
             "UPDATE pagos SET monto = ?, fecha = ?, concepto = ?, estado = ? WHERE id = ?",
             (monto, fecha, concepto, estado, id_pago),
         )
+        # Una cuenta por cobrar que se marca como pagada entra a la CAJA.
+        if antes and antes["estado"] == "pendiente" and estado == "pagado":
+            import datetime
+            conn.execute(
+                "INSERT INTO caja (venta_id, fecha, hora, metodo_pago, monto, "
+                "origen, detalle) VALUES (NULL, ?, ?, 'efectivo', ?, "
+                "'pago', ?)",
+                (fecha, datetime.datetime.now().strftime("%H:%M:%S"),
+                 monto, concepto),
+            )
         conn.commit()
     except sqlite3.Error as e:
         raise DatabaseError(f"Error al actualizar el pago: {e}") from e
@@ -812,17 +860,20 @@ def _numero_factura(conn):
     return f"F-{ano}-{fila[0] + 1:04d}"
 
 
-def listar_ventas(desde=None, hasta=None, query=None, solo_activas=False):
+def listar_ventas(desde=None, hasta=None, query=None, solo_activas=False,
+                  metodo=None, producto_id=None):
     """Historial de ventas con filtros opcionales. Más recientes primero.
 
     - desde/hasta: rango de fechas (AAAA-MM-DD, inclusivo).
-    - query: texto buscado en factura o nombre de cliente.
+    - query: texto buscado en factura, nombre de cliente o producto vendido.
     - solo_activas: True excluye las ventas anuladas.
+    - metodo: filtra por método de pago ('efectivo', 'transferencia', 'tarjeta').
+    - producto_id: ventas que incluyan ese producto.
     """
     conn = conectar()
     try:
         sql = ("SELECT v.id, v.factura, v.cliente_id, v.cliente_nombre, "
-               "v.metodo_pago, v.subtotal, v.descuento, v.total, "
+               "v.metodo_pago, v.subtotal, v.descuento, v.impuesto, v.total, "
                "v.monto_recibido, v.cambio, v.fecha, v.hora, v.anulada, "
                "v.motivo_anulacion FROM ventas v WHERE 1=1")
         params = []
@@ -834,11 +885,21 @@ def listar_ventas(desde=None, hasta=None, query=None, solo_activas=False):
         if hasta:
             sql += " AND v.fecha <= ?"
             params.append(hasta)
+        if metodo:
+            sql += " AND v.metodo_pago = ?"
+            params.append(metodo)
+        if producto_id:
+            sql += (" AND EXISTS (SELECT 1 FROM venta_detalles d "
+                    "WHERE d.venta_id = v.id AND d.producto_id = ?)")
+            params.append(producto_id)
         if query:
-            sql += " AND (v.factura LIKE ? COLLATE NOCASE OR " \
-                   "v.cliente_nombre LIKE ? COLLATE NOCASE)"
+            sql += (" AND (v.factura LIKE ? COLLATE NOCASE OR "
+                    "v.cliente_nombre LIKE ? COLLATE NOCASE OR "
+                    "EXISTS (SELECT 1 FROM venta_detalles d "
+                    "JOIN productos p ON p.id = d.producto_id "
+                    "WHERE d.venta_id = v.id AND p.nombre LIKE ? COLLATE NOCASE))")
             q = f"%{query.strip()}%"
-            params += [q, q]
+            params += [q, q, q]
         sql += " ORDER BY v.fecha DESC, v.id DESC"
         return conn.execute(sql, params).fetchall()
     finally:
@@ -851,8 +912,8 @@ def obtener_venta(id_venta):
     try:
         return conn.execute(
             "SELECT id, factura, cliente_id, cliente_nombre, metodo_pago, "
-            "subtotal, descuento, total, monto_recibido, cambio, fecha, hora, "
-            "anulada, motivo_anulacion FROM ventas WHERE id = ?",
+            "subtotal, descuento, impuesto, total, monto_recibido, cambio, "
+            "fecha, hora, anulada, motivo_anulacion FROM ventas WHERE id = ?",
             (id_venta,),
         ).fetchone()
     finally:
@@ -894,14 +955,23 @@ def resumen_ventas(desde=None, hasta=None):
         conn.close()
 
 
+def _concepto_credito(factura):
+    """Concepto determinista del cargo por cuenta cuando una venta es parcial."""
+    return f"Venta {factura} (pago parcial)"
+
+
 def crear_venta(cliente_id, cliente_nombre, metodo_pago,
                 subtotal, descuento, total, monto_recibido, cambio,
-                items):
+                items, impuesto=0.0):
     """Guarda una venta completa en una sola transacción.
 
     - items: lista de dicts con 'producto_id' y 'cantidad'.
     - Verifica el stock de cada producto ANTES de escribir cualquier cosa.
     - Descuenta existencias y registra el movimiento 'salida' por producto.
+    - Registra el cobro en la CAJA con su método de pago y monto recibido.
+    - Si el pago es parcial y hay cliente registrado, crea la cuenta por
+      cobrar (pago 'pendiente') por la diferencia, todo en la misma
+      transacción.
     - Si cualquier paso falla, se revierte todo (rollback).
     Devuelve la venta creada (con su factura asignada).
     """
@@ -930,10 +1000,12 @@ def crear_venta(cliente_id, cliente_nombre, metodo_pago,
         ahora = datetime.datetime.now().strftime("%H:%M:%S")
         cursor = conn.execute(
             "INSERT INTO ventas (factura, cliente_id, cliente_nombre, "
-            "metodo_pago, subtotal, descuento, total, monto_recibido, "
-            "cambio, fecha, hora) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "metodo_pago, subtotal, descuento, impuesto, total, "
+            "monto_recibido, cambio, fecha, hora) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (factura, cliente_id, cliente_nombre, metodo_pago,
-             subtotal, descuento, total, monto_recibido, cambio, hoy, ahora),
+             subtotal, descuento, impuesto, total, monto_recibido, cambio,
+             hoy, ahora),
         )
         id_venta = cursor.lastrowid
         # --- Detalles y descuento de inventario (por producto agregado) ---
@@ -958,6 +1030,22 @@ def crear_venta(cliente_id, cliente_nombre, metodo_pago,
                 "cantidad, fecha, descripcion) VALUES (?, 'salida', ?, ?, ?)",
                 (producto_id, cantidad, hoy, f"Venta {factura}"),
             )
+        # --- Cobro en la CAJA (solo si se recibió dinero) ---
+        if monto_recibido > 0:
+            conn.execute(
+                "INSERT INTO caja (venta_id, fecha, hora, metodo_pago, monto, "
+                "origen, detalle) VALUES (?, ?, ?, ?, ?, 'venta', ?)",
+                (id_venta, hoy, ahora, metodo_pago, monto_recibido,
+                 f"Venta {factura}"),
+            )
+        # --- Venta a crédito: cuenta por cobrar por la diferencia ---
+        pendiente = round(total - monto_recibido, 2)
+        if pendiente > 0 and cliente_id is not None:
+            conn.execute(
+                "INSERT INTO pagos (cliente_id, monto, fecha, concepto, estado) "
+                "VALUES (?, ?, ?, ?, 'pendiente')",
+                (cliente_id, pendiente, hoy, _concepto_credito(factura)),
+            )
         conn.commit()
         return obtener_venta(id_venta)
     except DatabaseError:
@@ -975,6 +1063,9 @@ def anular_venta(id_venta, motivo=""):
 
     Marca la venta como anulada (se conserva el historial), devuelve las
     unidades al inventario y registra el movimiento 'entrada' por producto.
+    Sincroniza la caja y las cuentas por cobrar:
+    - borra el movimiento de caja generado por el cobro de la venta;
+    - cancela el cargo por cuenta por cobrar si el pago quedó pendiente.
     Todo en una sola transacción: si algo falla, no se modifica nada.
     """
     conn = conectar()
@@ -1010,6 +1101,13 @@ def anular_venta(id_venta, motivo=""):
                     (det["producto_id"], det["cantidad"], hoy,
                      f"Anulación de la venta {venta['factura']}"),
                 )
+        # --- Sincronización con la CAJA ---
+        conn.execute("DELETE FROM caja WHERE venta_id = ?", (id_venta,))
+        # --- Sincronización con cuentas por cobrar (solo si sigue pendiente) ---
+        conn.execute(
+            "DELETE FROM pagos WHERE concepto = ? AND estado = 'pendiente'",
+            (_concepto_credito(venta["factura"]),),
+        )
         conn.execute(
             "UPDATE ventas SET anulada = 1, motivo_anulacion = ? WHERE id = ?",
             (motivo.strip(), id_venta),
@@ -1022,5 +1120,103 @@ def anular_venta(id_venta, motivo=""):
     except sqlite3.Error as e:
         conn.rollback()
         raise DatabaseError(f"No se pudo anular la venta: {e}") from e
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------- CAJA Y REPORTES POS
+def buscar_producto_por_codigo(codigo):
+    """Busca un producto por código de barras exacto (para escáneres POS).
+
+    Los lectores de códigos envían el código y la tecla Enter; si el código
+    existe se devuelve la fila del producto, si no None.
+    """
+    codigo = str(codigo).strip()
+    if not codigo:
+        return None
+    conn = conectar()
+    try:
+        return conn.execute(
+            "SELECT id, nombre, codigo, descripcion, categoria, precio_venta, "
+            "cantidad, stock_minimo FROM productos WHERE codigo = ? COLLATE NOCASE",
+            (codigo,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def listar_caja(desde=None, hasta=None, metodo=None):
+    """Movimientos de caja: cobros de ventas y pagos de clientes. Más nuevos primero."""
+    conn = conectar()
+    try:
+        sql = ("SELECT c.id, c.venta_id, c.fecha, c.hora, c.metodo_pago, "
+               "c.monto, c.origen, c.detalle FROM caja c WHERE 1=1")
+        params = []
+        if desde:
+            sql += " AND c.fecha >= ?"
+            params.append(desde)
+        if hasta:
+            sql += " AND c.fecha <= ?"
+            params.append(hasta)
+        if metodo:
+            sql += " AND c.metodo_pago = ?"
+            params.append(metodo)
+        sql += " ORDER BY c.fecha DESC, c.id DESC"
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def resumen_caja(desde=None, hasta=None):
+    """Totales de caja del período: ingresos, movimiento y desglose por método."""
+    conn = conectar()
+    try:
+        sql = ("SELECT COALESCE(SUM(monto), 0) AS total, COUNT(*) AS n "
+               "FROM caja WHERE 1=1")
+        params = []
+        if desde:
+            sql += " AND fecha >= ?"
+            params.append(desde)
+        if hasta:
+            sql += " AND fecha <= ?"
+            params.append(hasta)
+        fila = conn.execute(sql, params).fetchone()
+        por_metodo = {}
+        sql2 = ("SELECT metodo_pago, COALESCE(SUM(monto), 0) AS total "
+                "FROM caja WHERE 1=1")
+        params2 = []
+        if desde:
+            sql2 += " AND fecha >= ?"
+            params2.append(desde)
+        if hasta:
+            sql2 += " AND fecha <= ?"
+            params2.append(hasta)
+        sql2 += " GROUP BY metodo_pago"
+        for f in conn.execute(sql2, params2):
+            por_metodo[f["metodo_pago"]] = f["total"]
+        return {"total": fila["total"], "movimientos": fila["n"],
+                "por_metodo": por_metodo}
+    finally:
+        conn.close()
+
+
+def ventas_por_metodo(desde=None, hasta=None):
+    """Ventas activas desglosadas por método de pago (para reportes)."""
+    conn = conectar()
+    try:
+        sql = ("SELECT metodo_pago, COUNT(*) AS n_ventas, "
+               "COALESCE(SUM(total), 0) AS ingresos "
+               "FROM ventas WHERE anulada = 0")
+        params = []
+        if desde:
+            sql += " AND fecha >= ?"
+            params.append(desde)
+        if hasta:
+            sql += " AND fecha <= ?"
+            params.append(hasta)
+        sql += " GROUP BY metodo_pago"
+        filas = conn.execute(sql, params).fetchall()
+        return [{"metodo": f["metodo_pago"], "n_ventas": f["n_ventas"],
+                 "ingresos": f["ingresos"]} for f in filas]
     finally:
         conn.close()
