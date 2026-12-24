@@ -238,16 +238,21 @@ class TablaProfesional(ctk.CTkFrame):
         self._edit = None
         self._borrar = None
         self._marcar = None
+        self._datos = []          # filas actuales (para ordenar por columna)
+        self._lbls_cab = []       # (label de cabecera, índice de columna)
+        self._desc = {}           # sentido de orden por columna
 
         # Cabecera destacada
         cabecera = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=10,
                                 border_width=1, border_color=C_BORDE)
         cabecera.pack(fill="x")
-        for col, ancho in zip(self.columnas, self.anchos):
-            ctk.CTkLabel(cabecera, text=col, text_color=C_TEXTO,
-                         font=("Segoe UI", 12, "bold"),
-                         width=int(ancho * 130), anchor="w").pack(
-                side="left", padx=12, pady=9)
+        for indice, (col, ancho) in enumerate(zip(self.columnas, self.anchos)):
+            lbl = ctk.CTkLabel(cabecera, text=col, text_color=C_TEXTO,
+                               font=("Segoe UI", 12, "bold"),
+                               width=int(ancho * 130), anchor="w")
+            lbl.pack(side="left", padx=12, pady=9)
+            lbl.bind("<Button-1>", lambda e, i=indice: self.ordenar(i))
+            self._lbls_cab.append((lbl, indice))
         if self.acciones:
             ctk.CTkLabel(cabecera, text="Acciones", text_color=C_TEXTO,
                          font=("Segoe UI", 12, "bold"), width=110,
@@ -277,13 +282,17 @@ class TablaProfesional(ctk.CTkFrame):
         for _, frame, _ in self._filas:
             frame.destroy()
         self._filas = []
+        self._datos = []
         self._seleccion = None
         self._frame_sel = None
+        for lbl, indice in self._lbls_cab:
+            lbl.configure(text=self.columnas[indice])
         self._vacio.pack(fill="x", pady=12)
 
     def cargar(self, filas):
         """filas: lista de (id_registro, [texto por columna])."""
         self.limpiar()
+        self._datos = list(filas)
         if not filas:
             self._vacio.pack(fill="x", pady=12)
             return
@@ -328,6 +337,30 @@ class TablaProfesional(ctk.CTkFrame):
             frame.bind("<Enter>", lambda e, f=frame, b=base: self._hover(f, b))
             frame.bind("<Leave>", lambda e, f=frame, b=base: self._fin_hover(f, b))
             self._filas.append((id_registro, frame, base))
+
+    def _clave(self, texto):
+        """Clave de ordenación: números primero (sin RD$ ni comas), luego texto."""
+        t = str(texto).strip()
+        try:
+            return (0, float(t.replace("RD$", "").replace(",", "").replace("%", "")))
+        except ValueError:
+            return (1, t.lower())
+
+    def ordenar(self, col):
+        """Ordena por la columna; un segundo clic sobre ella invierte el sentido."""
+        if not self._datos:
+            return
+        descendente = self._desc.get(col, False)
+        self._desc[col] = not descendente
+        filas = sorted(self._datos, key=lambda f: self._clave(f[1][col]),
+                       reverse=descendente)
+        for lbl, indice in self._lbls_cab:
+            base = self.columnas[indice]
+            if indice == col:
+                lbl.configure(text=base + ("  ▼" if descendente else "  ▲"))
+            else:
+                lbl.configure(text=base)
+        self.cargar(filas)
 
     def _clic(self, frame, id_registro):
         self._seleccion = id_registro
@@ -630,6 +663,81 @@ class GraficoLinea(ctk.CTkFrame):
 
 
 # ------------------------------------------------------ VENTANAS MODALES
+class GraficoDona(ctk.CTkFrame):
+    """Gráfico de dona sobre tk.Canvas: distribución de montos por estado.
+    Datos reales de SQLite; sin dependencias externas."""
+
+    def __init__(self, master, titulo, **kw):
+        super().__init__(master, fg_color=C_PANEL, corner_radius=12,
+                         border_width=1, border_color=C_BORDE, **kw)
+        self._datos = []          # [(etiqueta, valor, color), ...]
+        self._deb = None
+        ctk.CTkLabel(self, text=titulo, font=FONT_MED,
+                     text_color=C_TEXTO).pack(anchor="w", padx=14, pady=(12, 0))
+        self.lbl_info = ctk.CTkLabel(self, text="", font=FONT_SMALL,
+                                     text_color=C_SUB)
+        self.lbl_info.pack(anchor="w", padx=14)
+        self.canvas = tk.Canvas(self, bg=C_PANEL, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True, padx=6, pady=(4, 12))
+        self.canvas.bind("<Configure>", self._redibujar)
+
+    def set_datos(self, datos):
+        self._datos = list(datos)
+        self._redibujar()
+
+    def _redibujar(self, evento=None):
+        if self._deb:
+            self.after_cancel(self._deb)
+        self._deb = self.after(140, self._dibujar)
+
+    def _dibujar(self):
+        self._deb = None
+        self.canvas.delete("all")
+        ancho = self.canvas.winfo_width()
+        alto = self.canvas.winfo_height()
+        if ancho < 60 or alto < 60:
+            return
+        segmentos = [(e, v, c) for e, v, c in self._datos if v > 0]
+        total = sum(v for _, v, _ in segmentos)
+        if total <= 0:
+            self.canvas.create_text(ancho // 2, alto // 2,
+                                    text="Sin datos para el período",
+                                    fill=C_SUB, font=FONT_SMALL)
+            return
+        lado = min(alto - 20, int(ancho * 0.42))
+        cx = lado // 2 + 8
+        cy = alto // 2
+        r = lado // 2
+        grosor = max(12, r // 3)
+        acumulado = 0.0
+        for etiqueta, valor, color in segmentos:
+            grados = 360.0 * valor / total
+            self.canvas.create_arc(cx - r, cy - r, cx + r, cy + r,
+                                   start=90 - acumulado, extent=-grados,
+                                   outline=color, width=grosor, style="arc")
+            acumulado += grados
+        # Agujero interior y cifra central
+        ri = r - grosor
+        self.canvas.create_oval(cx - ri, cy - ri, cx + ri, cy + ri,
+                                fill=C_PANEL, outline="")
+        self.canvas.create_text(cx, cy - 10, text=fmt_corto(total),
+                                fill=C_TEXTO, font=("Segoe UI", 17, "bold"))
+        self.canvas.create_text(cx, cy + 18, text="total del período",
+                                fill=C_SUB, font=FONT_SMALL)
+        # Leyenda a la derecha
+        x0 = lado + 22
+        y = cy - len(segmentos) * 13
+        for etiqueta, valor, color in segmentos:
+            pct = 100 * valor / total
+            self.canvas.create_rectangle(x0, y - 6, x0 + 12, y + 6,
+                                         fill=color, outline="")
+            self.canvas.create_text(x0 + 18, y, anchor="w",
+                                    text=f"{etiqueta}: {fmt_corto(valor)}"
+                                         f" ({pct:.0f}%)",
+                                    fill=C_TEXTO, font=FONT_SMALL)
+            y += 28
+
+
 class VentanaModal(ctk.CTkToplevel):
     """Ventana base para los formularios de alta y edición."""
 
@@ -886,7 +994,12 @@ class PaginaInicio(ctk.CTkFrame):
         self.gra_comparacion = GraficoBarras(fila_comparacion,
                                              "Recibidos vs pendientes",
                                              fmt=fmt_dinero)
-        self.gra_comparacion.pack(fill="both", expand=True)
+        self.gra_comparacion.pack(side="left", expand=True, fill="both",
+                                  padx=(0, 8))
+        self.gra_estado = GraficoDona(fila_comparacion, "Estado de los pagos",
+                                      width=320)
+        self.gra_estado.pack(side="left", expand=False, fill="both",
+                             padx=(8, 0))
 
         # ------- Actividad reciente
         actividad = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
@@ -985,6 +1098,21 @@ class PaginaInicio(ctk.CTkFrame):
         ])
         self.gra_comparacion.lbl_info.configure(
             text=f"Recibido: {fmt_dinero(totales['total_pagados'])} · "
+                 f"Pendiente: {fmt_dinero(totales['total_pendientes'])}")
+
+        # Dona: distribución por estado real (pagado / pendiente / vencido)
+        pagados = totales["total_pagados"]
+        # El pendiente total incluye vencidos; se reparte con datos reales:
+        n_vencidos_monto = sum(
+            p["monto"] for p in database.listar_pagos(estado="vencido"))
+        n_pendiente_monto = totales["total_pendientes"] - n_vencidos_monto
+        self.gra_estado.set_datos([
+            ("Pagado", pagados, C_VERDE),
+            ("Pendiente", n_pendiente_monto, C_AMARILLO),
+            ("Vencido", n_vencidos_monto, C_ROJO),
+        ])
+        self.gra_estado.lbl_info.configure(
+            text=f"Recibido: {fmt_dinero(pagados)} · "
                  f"Pendiente: {fmt_dinero(totales['total_pendientes'])}")
 
         # ------- Actividad reciente (últimos pagos reales)
@@ -1725,6 +1853,22 @@ class Sidebar(ctk.CTkFrame):
                                              text_color=C_SUB)
         self.lbl_estadisticas.pack(side="right")
 
+        # ------- Búsqueda global (clientes y pagos)
+        caja_busqueda = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                     border_width=1, border_color=C_BORDE)
+        caja_busqueda.pack(fill="x", padx=14, pady=(10, 0))
+        interior_b = ctk.CTkFrame(caja_busqueda, fg_color="transparent")
+        interior_b.pack(fill="x", padx=10, pady=10)
+        self.entrada_busqueda = ctk.CTkEntry(
+            interior_b, placeholder_text="Buscar clientes o pagos…",
+            height=34, font=FONT_SMALL)
+        self.entrada_busqueda.pack(fill="x")
+        self.entrada_busqueda.bind("<Return>", lambda e: self.app.buscar_global())
+        self.btn_buscar = BotonAccion(interior_b, "Buscar", icono="🔍",
+                                      fg_color=C_PANEL2, altura=34,
+                                      comando=self.app.buscar_global)
+        self.btn_buscar.pack(fill="x", pady=(8, 0))
+
         # ------- Navegación
         self._nav = ctk.CTkFrame(self, fg_color="transparent")
         self._nav.pack(fill="both", expand=True, padx=14, pady=(12, 0))
@@ -1797,6 +1941,80 @@ class Sidebar(ctk.CTkFrame):
         """Actualiza el contador de clientes del indicador de estado."""
         resumen = database.resumen_actual()
         self.lbl_estadisticas.configure(text=f"{resumen['total_clientes']} clientes")
+
+
+class VentanaResultados(ctk.CTkToplevel):
+    """Resultados de una búsqueda global: clientes y pagos coincidentes.
+    Al hacer clic en un resultado se navega a la sección correspondiente."""
+
+    def __init__(self, app, query, clientes, pagos):
+        super().__init__(app)
+        self.app = app
+        self.title(f"Búsqueda: '{query}'")
+        self.configure(fg_color=C_FONDO)
+        self.resizable(False, False)
+        self.transient(app)
+        self.attributes("-topmost", True)
+        self.geometry(f"540x480+{app.winfo_rootx() + 80}+{app.winfo_rooty() + 40}")
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        ctk.CTkLabel(self, text=f"{len(clientes) + len(pagos)} resultado(s)",
+                     font=FONT_MED, text_color=C_TEXTO).pack(pady=(16, 2))
+        caja = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        caja.pack(fill="both", expand=True, padx=18, pady=(6, 16))
+        if not clientes and not pagos:
+            ctk.CTkLabel(caja, text="Sin resultados para tu búsqueda.",
+                         text_color=C_SUB, font=FONT).pack(pady=12)
+            return
+        for cli in clientes:
+            detalle = (f"{cli['telefono'] or 'sin teléfono'}  ·  "
+                       f"registrado el {cli['fecha_registro']}")
+            self._fila(caja, "👥", cli["nombre"], detalle,
+                       lambda c=cli: self._ir_cliente(c))
+        for pag in pagos:
+            estado = logic.estado_real(pag)
+            detalle = (f"{pag['fecha']}  ·  {fmt_dinero(pag['monto'])}  ·  "
+                       f"{ESTADOS_TEXTO.get(estado, estado.capitalize())}")
+            self._fila(caja, "💳", pag["nombre"], detalle,
+                       lambda p=pag: self._ir_pago(p))
+
+    def _fila(self, caja, icono, titulo, detalle, comando):
+        fila = ctk.CTkFrame(caja, fg_color=C_PANEL, corner_radius=10,
+                            border_width=1, border_color=C_BORDE)
+        fila.pack(fill="x", pady=4)
+        ctk.CTkLabel(fila, text=icono, font=FONT_ICONO).pack(
+            side="left", padx=(12, 0), pady=10)
+        interior = ctk.CTkFrame(fila, fg_color="transparent")
+        interior.pack(side="left", padx=8)
+        ctk.CTkLabel(interior, text=titulo, text_color=C_TEXTO,
+                     font=FONT_MED, anchor="w").pack(fill="x")
+        ctk.CTkLabel(interior, text=detalle, text_color=C_SUB,
+                     font=FONT_SMALL, anchor="w").pack(fill="x")
+        fila.bind("<Button-1>", lambda e: comando())
+        fila.bind("<Enter>", lambda e: fila.configure(fg_color=C_CARD2))
+        fila.bind("<Leave>", lambda e: fila.configure(fg_color=C_PANEL))
+
+    def _ir_cliente(self, cliente):
+        self.destroy()
+        pagina = self.app.paginas["clientes"]
+        pagina.busqueda.delete(0, tk.END)
+        pagina.busqueda.insert(0, cliente["nombre"])
+        self.app.mostrar("clientes")
+
+    def _ir_pago(self, pago):
+        estado = logic.estado_real(pago)
+        self.destroy()
+        self.app.mostrar("historial")
+        messagebox.showinfo(
+            "Pago encontrado",
+            f"{pago['nombre']}\nFecha: {pago['fecha']}\n"
+            f"Monto: {fmt_dinero(pago['monto'])}\n"
+            f"Concepto: {pago['concepto']}\n"
+            f"Estado: {ESTADOS_TEXTO.get(estado, estado.capitalize())}\n\n"
+            "Aquí puedes editarlo o borrarlo desde el historial.",
+            parent=self.app)
 
 
 # ------------------------------------------------------- APLICACIÓN PRINCIPAL
@@ -1878,3 +2096,17 @@ class App(ctk.CTk):
             f"Pendiente por cobrar: {fmt_dinero(p['total_pendientes'])}\n\n"
             "Puedes exportarlo en CSV o TXT desde la sección 'Reportes'.",
             parent=self)
+
+    def buscar_global(self):
+        """Busca en toda la base de datos: clientes y pagos, y navega al resultado."""
+        query = self.sidebar.entrada_busqueda.get().strip()
+        if not query:
+            messagebox.showinfo("Búsqueda global",
+                                "Escribe un nombre, teléfono o concepto para buscar.",
+                                parent=self)
+            return
+        clientes = database.buscar_clientes(query)
+        q = query.lower()
+        pagos = [p for p in database.listar_pagos()
+                 if q in p["nombre"].lower() or q in p["concepto"].lower()]
+        VentanaResultados(self, query, clientes, pagos)
