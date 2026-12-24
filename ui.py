@@ -1522,9 +1522,21 @@ class PaginaHistorial(ctk.CTkFrame):
                                       columnas=["Cliente", "Fecha", "Monto (RD$)",
                                                 "Concepto", "Estado"],
                                       anchos=[2.2, 1.1, 1.2, 2.4, 1.0],
-                                      badge_col=4)
+                                      badge_col=4, acciones=True)
         self.tabla.pack(fill="both", expand=True, padx=16, pady=(4, 14))
+        # Acciones por fila: se reutilizan los manejadores de la página
+        # 'Pagos' (misma estructura de datos y mismos formularios modales).
+        self.tabla.conectar_acciones(self._editar, self._eliminar, self._marcar)
         self.refrescar()
+
+    def _editar(self, id_pago):
+        self.app.paginas["pagos"].editar_id(id_pago)
+
+    def _eliminar(self, id_pago):
+        self.app.paginas["pagos"].eliminar_id(id_pago)
+
+    def _marcar(self, id_pago):
+        self.app.paginas["pagos"].marcar_pagado(id_pago)
 
     def refrescar(self):
         estado = ESTADOS_FILTRO.get(self.combo_estado.get())
@@ -2629,9 +2641,16 @@ class PaginaPOS(ctk.CTkFrame):
                  for d in self._carrito.values()]
         nombre = self.combo_cliente.get()
         cliente_id = self._clientes.get(nombre) if nombre != "Cliente ocasional" else None
-        metodo = {"Efectivo": "efectivo",
-                  "Transferencia": "transferencia",
-                  "Tarjeta": "tarjeta"}[self.combo_metodo.get()]
+        mapa_metodos = {"Efectivo": "efectivo",
+                        "Transferencia": "transferencia",
+                        "Tarjeta": "tarjeta"}
+        metodo = mapa_metodos.get(self.combo_metodo.get())
+        if metodo is None:
+            messagebox.showerror("Método no válido",
+                                 f"'{self.combo_metodo.get()}' no es un método de "
+                                 "pago válido. Usa Efectivo, Transferencia o Tarjeta.",
+                                 parent=self.winfo_toplevel())
+            return
         recibido = self.entrada_recibido.get()
         if metodo == "efectivo" and not recibido.strip():
             # Con cliente registrado, un campo vacío es venta a crédito al 100%
@@ -2706,6 +2725,7 @@ class VentanaDetalleVenta(ctk.CTkToplevel):
             self.grab_set()
         except tk.TclError:
             pass
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
 
         cab = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
                            border_width=1, border_color=C_BORDE)
@@ -2805,6 +2825,14 @@ class VentanaDetalleVenta(ctk.CTkToplevel):
         messagebox.showinfo("Comprobante",
                             f"Comprobante enviado a la impresora.\n\nArchivo:\n{ruta}",
                             parent=self)
+
+    def destroy(self):
+        # Liberar el grab antes de cerrar para no bloquear la ventana principal
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        super().destroy()
 
 
 class PaginaVentas(ctk.CTkFrame):
@@ -3305,8 +3333,17 @@ class VentanaResultados(ctk.CTkToplevel):
             f"Monto: {fmt_dinero(pago['monto'])}\n"
             f"Concepto: {pago['concepto']}\n"
             f"Estado: {ESTADOS_TEXTO.get(estado, estado.capitalize())}\n\n"
-            "Aquí puedes editarlo o borrarlo desde el historial.",
+            "Aquí puedes editarlo, confirmarlo o borrarlo con los "
+            "botones de la fila.",
             parent=self.app)
+
+    def destroy(self):
+        # Liberar el grab antes de cerrar para no bloquear la ventana principal
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        super().destroy()
 
 
 # ------------------------------------------------------- APLICACIÓN PRINCIPAL
