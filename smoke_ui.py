@@ -36,6 +36,11 @@ cli_cobranza = database.buscar_clientes("Cobranza")[0]
 fecha_antigua = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
 logic.registrar_pago(cli_cobranza["id"], 250, fecha_antigua,
                      "Deuda de prueba", estado="pendiente")
+app.mostrar("dashboard")
+app.update()
+pagina_dashboard = app.paginas["dashboard"]
+assert "por_cobrar" in pagina_dashboard.kpis
+assert pagina_dashboard.kpis["por_cobrar"][0].cget("text") == ui.fmt_dinero(250)
 app.mostrar("cobranza")
 app.update()
 pagina_cobranza = app.paginas["cobranza"]

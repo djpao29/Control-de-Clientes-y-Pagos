@@ -58,6 +58,7 @@ ICONOS_TARJETAS = {
     "activos": "⚡",
     "ingresos": "💰",
     "pendientes": "⏳",
+    "por_cobrar": "📞",
     "ventas_mes": "🧾",
     "ingresos_ventas": "💰",
 }
@@ -1004,6 +1005,7 @@ class PaginaInicio(ctk.CTkFrame):
                               ("clientes_activos", "Clientes activos"),
                               ("ingresos_mes", "Ingresos del mes"),
                               ("pagos_pendientes", "Pagos pendientes"),
+                              ("por_cobrar", "Por cobrar"),
                               ("ventas_mes", "Ventas del mes"),
                               ("ingresos_ventas", "Ingresos de ventas")]:
             self.kpis[clave] = self._tarjeta_kpi(caja_kpis, clave, titulo)
@@ -1105,6 +1107,17 @@ class PaginaInicio(ctk.CTkFrame):
             partes.append(f"{resumen['vencidos']} vencido(s)")
         v_desc.configure(text=" · ".join(partes) if partes
                          else "Todo al día, sin pendientes")
+
+        # ------- Cuentas por cobrar (resumen de antigüedad de Cobranza)
+        cxc = logic.antiguedad_cxc()
+        v_cifra, v_desc = self.kpis["por_cobrar"]
+        v_cifra.configure(text=fmt_dinero(cxc["total_por_cobrar"]))
+        if cxc["pagos_pendientes"]:
+            v_desc.configure(
+                text=f"{cxc['pagos_pendientes']} pago(s) · "
+                     f"{fmt_dinero(cxc['monto_vencido'])} vencido")
+        else:
+            v_desc.configure(text="Sin cuentas por cobrar")
 
         # ------- KPIs de ventas reales del POS
         hoy = logic.fecha_hoy()
