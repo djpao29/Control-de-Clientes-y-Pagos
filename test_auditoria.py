@@ -268,7 +268,42 @@ except logic.ValidationError:
     pass
 print('cierre de caja OK')
 
-print('== 13. Persistencia y respaldo ==')
+print('== 13. Cobranza: antigüedad de cuentas por cobrar ==')
+# Deuda vieja (vencida) y pago pendiente con fecha futura (no vencido):
+# así la prueba no depende del desfase local/UTC de SQLite date('now')
+fecha_vieja_cxb = (datetime.date.today() - datetime.timedelta(days=120)).isoformat()
+fecha_futura_cxb = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+logic.registrar_pago(cli_juan['id'], 500, fecha_vieja_cxb, 'Deuda vieja',
+                     estado='pendiente')
+logic.registrar_pago(cli_maria['id'], 200, fecha_futura_cxb, 'Pago próximo',
+                     estado='pendiente')
+cobranza = logic.listar_cobranza()
+assert len(cobranza) == 2
+assert cobranza[0]['concepto'] == 'Deuda vieja'  # más antiguo primero
+assert cobranza[0]['dias'] > 90
+assert logic.estado_real(cobranza[0]) == 'vencido'
+assert logic.estado_real(cobranza[1]) == 'pendiente'
+assert cobranza[1]['dias'] <= 0
+assert len(logic.listar_cobranza(solo_vencidos=True)) == 1
+datos_cxb = logic.antiguedad_cxc()
+assert datos_cxb['total_por_cobrar'] == 700.0
+assert datos_cxb['monto_vencido'] == 500.0
+assert datos_cxb['pagos_pendientes'] == 2 and datos_cxb['pagos_vencidos'] == 1
+assert datos_cxb['clientes_con_deuda'] == 2
+# Los tramos de antigüedad deben sumar el total pendiente
+assert round(sum(t['monto'] for t in datos_cxb['tramos']), 2) == \
+    round(datos_cxb['total_por_cobrar'], 2)
+assert sum(t['pagos'] for t in datos_cxb['tramos']) == 2
+viejo = next(t for t in datos_cxb['tramos'] if t['monto'] == 500.0)
+assert viejo['etiqueta'] == 'Más de 90 días' and viejo['pagos'] == 1
+ruta_cxb = logic.exportar_cobranza_csv()
+assert os.path.exists(ruta_cxb)
+contenido_cxb = pathlib.Path(ruta_cxb).read_text(encoding='utf-8-sig')
+assert 'Deuda vieja' in contenido_cxb
+assert contenido_cxb.splitlines()[0].startswith('ID,Cliente')
+print('cobranza OK')
+
+print('== 14. Persistencia y respaldo ==')
 assert len(database.listar_clientes()) == 2
 assert len(database.listar_ventas()) == 4
 assert len(database.listar_movimientos()) == 10
@@ -277,7 +312,7 @@ shutil.copy2(database.DB_PATH, pathlib.Path(CARPETA_EXPORT) / 'respaldo.db')
 assert (pathlib.Path(CARPETA_EXPORT) / 'respaldo.db').exists()
 print('persistencia OK')
 
-print('== 14. Integridad final: sin huérfanos ni duplicados ==')
+print('== 15. Integridad final: sin huérfanos ni duplicados ==')
 conn = database.conectar()
 assert conn.execute('SELECT COUNT(*) FROM venta_detalles d LEFT JOIN '
                     'ventas v ON v.id = d.venta_id WHERE v.id IS NULL').fetchone()[0] == 0

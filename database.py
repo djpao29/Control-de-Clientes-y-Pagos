@@ -1351,3 +1351,68 @@ def ventas_por_metodo(desde=None, hasta=None):
                  "ingresos": f["ingresos"]} for f in filas]
     finally:
         conn.close()
+
+
+# ------------------------------------------------------------- COBRANZA
+def listar_cobranza(solo_vencidos=False):
+    """Cuentas por cobrar: pagos pendientes con su antigüedad en días.
+
+    `dias` se calcula en SQLite (julianday) y la lista se ordena del más
+    antiguo al más reciente, que es el orden de urgencia de cobro.
+    """
+    conn = conectar()
+    try:
+        sql = (
+            "SELECT p.id, p.cliente_id, c.nombre, c.telefono, p.monto, "
+            "p.fecha, p.concepto, p.estado, "
+            "CAST(julianday(date('now')) - julianday(p.fecha) AS INTEGER) "
+            "AS dias "
+            "FROM pagos p JOIN clientes c ON c.id = p.cliente_id "
+            "WHERE p.estado = 'pendiente'"
+        )
+        if solo_vencidos:
+            sql += " AND p.fecha < date('now')"
+        sql += " ORDER BY p.fecha ASC, p.id ASC"
+        return conn.execute(sql).fetchall()
+    finally:
+        conn.close()
+
+
+def resumen_cobranza():
+    """Resumen de cuentas por cobrar en una sola consulta: totales,
+    vencidos, clientes con deuda y tramos de antigüedad (0-30, 31-60,
+    61-90 y más de 90 días) con su conteo y monto."""
+    conn = conectar()
+    try:
+        fila = conn.execute(
+            "SELECT COUNT(*) AS n_pagos, "
+            "COALESCE(SUM(monto), 0) AS total, "
+            "COALESCE(SUM(CASE WHEN fecha < date('now') THEN monto "
+            "ELSE 0 END), 0) AS monto_vencido, "
+            "COUNT(CASE WHEN fecha < date('now') THEN 1 END) AS n_vencidos, "
+            "COUNT(DISTINCT cliente_id) AS clientes_con_deuda, "
+            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "<= 30 THEN monto ELSE 0 END), 0) AS monto_0_30, "
+            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "<= 30 THEN 1 END) AS n_0_30, "
+            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "> 30 AND julianday(date('now')) - julianday(fecha) <= 60 "
+            "THEN monto ELSE 0 END), 0) AS monto_31_60, "
+            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "> 30 AND julianday(date('now')) - julianday(fecha) <= 60 "
+            "THEN 1 END) AS n_31_60, "
+            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "> 60 AND julianday(date('now')) - julianday(fecha) <= 90 "
+            "THEN monto ELSE 0 END), 0) AS monto_61_90, "
+            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "> 60 AND julianday(date('now')) - julianday(fecha) <= 90 "
+            "THEN 1 END) AS n_61_90, "
+            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "> 90 THEN monto ELSE 0 END), 0) AS monto_90_mas, "
+            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "> 90 THEN 1 END) AS n_90_mas "
+            "FROM pagos WHERE estado = 'pendiente'"
+        ).fetchone()
+        return dict(fila)
+    finally:
+        conn.close()

@@ -1080,3 +1080,56 @@ def imprimir_comprobante(id_venta):
         raise ValidationError(
             f"No se pudo abrir el PDF ({e}), pero se generó en: {ruta}")
     return ruta
+
+
+# ------------------------------------------------------ COBRANZA (CxC)
+TRAMOS_ANTIGUEDAD = [
+    ("0 a 30 días", 0, 30, "monto_0_30", "n_0_30"),
+    ("31 a 60 días", 31, 60, "monto_31_60", "n_31_60"),
+    ("61 a 90 días", 61, 90, "monto_61_90", "n_61_90"),
+    ("Más de 90 días", 91, None, "monto_90_mas", "n_90_mas"),
+]
+
+
+def antiguedad_cxc():
+    """Tramos de antigüedad de cuentas por cobrar con conteo, monto y
+    porcentaje sobre el total pendiente (datos reales de SQLite)."""
+    resumen = database.resumen_cobranza()
+    total = resumen["total"]
+    tramos = []
+    for etiqueta, _bajo, _alto, clave_monto, clave_n in TRAMOS_ANTIGUEDAD:
+        monto = resumen[clave_monto]
+        n = resumen[clave_n]
+        pct = round(monto / total * 100, 1) if total else 0.0
+        tramos.append({"etiqueta": etiqueta, "pagos": n, "monto": monto,
+                       "porcentaje": pct})
+    return {
+        "total_por_cobrar": total,
+        "monto_vencido": resumen["monto_vencido"],
+        "pagos_pendientes": resumen["n_pagos"],
+        "pagos_vencidos": resumen["n_vencidos"],
+        "clientes_con_deuda": resumen["clientes_con_deuda"],
+        "tramos": tramos,
+    }
+
+
+def listar_cobranza(solo_vencidos=False):
+    """Cuentas por cobrar con antigüedad en días, del más antiguo al más
+    reciente (orden de urgencia de cobro)."""
+    return database.listar_cobranza(solo_vencidos=bool(solo_vencidos))
+
+
+def exportar_cobranza_csv():
+    """Exporta todas las cuentas por cobrar a CSV con su antigüedad."""
+    ruta = _nombre_archivo("cobranza", ".csv")
+    cobranza = database.listar_cobranza()
+    with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["ID", "Cliente", "Teléfono", "Fecha", "Días",
+                    f"Monto ({codigo_moneda()})", "Concepto", "Estado"])
+        for fila in cobranza:
+            w.writerow([fila["id"], fila["nombre"], fila["telefono"] or "",
+                        formatear_fecha(fila["fecha"]), fila["dias"],
+                        formatear_numero(fila["monto"]), fila["concepto"],
+                        estado_real(fila)])
+    return str(ruta)

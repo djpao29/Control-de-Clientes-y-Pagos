@@ -23,11 +23,31 @@ database.inicializar_bd()
 database.crear_producto("Prueba Modal", "PM-001", "x", "General",
                         10.0, 20.0, 5, 1)
 app = ui.App()
-for destino in ["dashboard", "clientes", "pagos", "historial", "inventario",
-                "pos", "ventas", "caja", "reportes", "configuracion"]:
+for destino in ["dashboard", "clientes", "pagos", "historial", "cobranza",
+                "inventario", "pos", "ventas", "caja", "reportes", "configuracion"]:
     app.mostrar(destino)
     app.update()
 print("UI-OK")
+
+# Cobranza funcional sobre la BD temporal: deuda vieja aparece vencida
+import datetime
+logic.registrar_cliente("Cliente Cobranza", "8095550000", "Calle Prueba")
+cli_cobranza = database.buscar_clientes("Cobranza")[0]
+fecha_antigua = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
+logic.registrar_pago(cli_cobranza["id"], 250, fecha_antigua,
+                     "Deuda de prueba", estado="pendiente")
+app.mostrar("cobranza")
+app.update()
+pagina_cobranza = app.paginas["cobranza"]
+assert len(pagina_cobranza.tabla._filas) == 1
+assert len(pagina_cobranza.tabla_tramos._filas) == 4  # los tramos siempre cargan
+assert pagina_cobranza.kpis["vencido"].cget("text") == ui.fmt_dinero(250)
+pagina_cobranza.combo_filtro.set("Solo vencidos")
+pagina_cobranza.refrescar()
+assert len(pagina_cobranza.tabla._filas) == 1  # 45 días => vencido
+pagina_cobranza.combo_filtro.set("Todo")
+pagina_cobranza.refrescar()
+print("pagina cobranza OK")
 
 config = app.paginas["configuracion"]
 assert config.combo_region.get() == "República Dominicana (DOP)"

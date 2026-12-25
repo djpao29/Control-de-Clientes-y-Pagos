@@ -45,6 +45,7 @@ ICONOS_NAV = {
     "clientes": "👥",
     "pagos": "💳",
     "historial": "📜",
+    "cobranza": "📞",
     "inventario": "📦",
     "pos": "🛒",
     "ventas": "🧾",
@@ -3257,6 +3258,146 @@ class PaginaCaja(ctk.CTkFrame):
                 text_color=C_AMARILLO)
 
 
+# -------------------------------------------------------------- COBRANZA
+class PaginaCobranza(ctk.CTkFrame):
+    """Cuentas por cobrar: antigüedad por tramos y lista de pagos
+    pendientes/vencidos con acciones para confirmarlos."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+
+        cabecera = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                                border_width=1, border_color=C_BORDE)
+        cabecera.pack(fill="x", padx=16, pady=(14, 10))
+        interior = ctk.CTkFrame(cabecera, fg_color="transparent")
+        interior.pack(side="left", padx=18, pady=12)
+        ctk.CTkLabel(interior, text="Cobranza", font=FONT_TITULO,
+                     text_color=C_TEXTO).pack(anchor="w")
+        ctk.CTkLabel(interior,
+                     text="Antigüedad de cuentas por cobrar y pagos pendientes",
+                     text_color=C_SUB, font=FONT_SMALL).pack(anchor="w")
+
+        controles = ctk.CTkFrame(cabecera, fg_color="transparent")
+        controles.pack(side="right", padx=14, pady=12)
+        fila = ctk.CTkFrame(controles, fg_color="transparent")
+        fila.pack()
+        self.combo_filtro = ctk.CTkComboBox(fila, font=FONT, width=150,
+                                            height=36,
+                                            values=["Todo", "Solo vencidos"])
+        _estilo_combo(self.combo_filtro)
+        self.combo_filtro.set("Todo")
+        self.combo_filtro.configure(command=lambda v: self.refrescar())
+        self.combo_filtro.pack(side="left", padx=(0, 8))
+        self.btn_csv = BotonAccion(fila, "Exportar CSV", icono="📁",
+                                   fg_color=C_PANEL2, altura=36,
+                                   comando=self.exportar_csv)
+        self.btn_csv.pack(side="left")
+        self.lbl_contador = ctk.CTkLabel(controles, text="", font=FONT_SMALL,
+                                         text_color=C_SUB)
+        self.lbl_contador.pack()
+
+        # KPIs de cuentas por cobrar
+        caja = ctk.CTkFrame(self, fg_color=C_PANEL, corner_radius=12,
+                            border_width=1, border_color=C_BORDE)
+        caja.pack(fill="x", padx=16)
+        interior_k = ctk.CTkFrame(caja, fg_color="transparent")
+        interior_k.pack(fill="x", padx=10, pady=8)
+        self.kpis = {}
+        for clave, titulo in [("por_cobrar", "Total por cobrar"),
+                              ("vencido", "Monto vencido"),
+                              ("pendientes", "Pagos pendientes"),
+                              ("clientes", "Clientes con deuda")]:
+            self.kpis[clave] = self._kpi(interior_k, clave, titulo)
+
+        # Antigüedad por tramos (0-30, 31-60, 61-90 y más de 90 días)
+        self.tabla_tramos = TablaProfesional(self,
+                                             columnas=["Tramo", "Pagos", "Monto",
+                                                       "% del total"],
+                                             anchos=[2.0, 0.8, 1.4, 1.2],
+                                             scrolleable=False)
+        self.tabla_tramos.pack(fill="x", padx=16, pady=(10, 4))
+
+        # Lista de cuentas por cobrar, del más antiguo al más reciente
+        self.tabla = TablaProfesional(self,
+                                      columnas=["Cliente", "Teléfono", "Fecha",
+                                                "Días", "Monto", "Concepto",
+                                                "Estado"],
+                                      anchos=[1.8, 1.0, 1.0, 0.5, 1.2, 1.6, 0.9],
+                                      badge_col=6, acciones=True)
+        self.tabla.pack(fill="both", expand=True, padx=16, pady=(4, 14))
+        # Acciones por fila: se reutilizan los manejadores de la página
+        # 'Pagos' (misma estructura de datos y mismos formularios modales).
+        self.tabla.conectar_acciones(self._editar, self._eliminar, self._marcar)
+        self.refrescar()
+
+    def _kpi(self, padre, clave, titulo):
+        caja = ctk.CTkFrame(padre, fg_color=C_PANEL2, corner_radius=10,
+                            border_width=1, border_color=C_BORDE)
+        caja.pack(side="left", expand=True, fill="x", padx=(0, 8))
+        ctk.CTkLabel(caja, text=titulo, font=FONT_SMALL,
+                     text_color=C_SUB).pack(padx=14, pady=(10, 0), anchor="w")
+        valor = ctk.CTkLabel(caja, text="—", font=FONT_CIFRA,
+                             text_color=C_TEXTO, anchor="w")
+        valor.pack(padx=14, pady=(2, 10), anchor="w")
+        return valor
+
+    def _editar(self, id_pago):
+        self.app.paginas["pagos"].editar_id(id_pago)
+
+    def _eliminar(self, id_pago):
+        self.app.paginas["pagos"].eliminar_id(id_pago)
+
+    def _marcar(self, id_pago):
+        self.app.paginas["pagos"].marcar_pagado(id_pago)
+        self.refrescar()  # los KPIs y tramos de cobranza también cambian
+
+    def refrescar(self):
+        """Recarga KPIs, tramos de antigüedad y lista de cuentas por cobrar."""
+        solo_vencidos = self.combo_filtro.get() == "Solo vencidos"
+        datos = logic.antiguedad_cxc()
+        self.kpis["por_cobrar"].configure(text=fmt_dinero(datos["total_por_cobrar"]))
+        self.kpis["vencido"].configure(text=fmt_dinero(datos["monto_vencido"]))
+        self.kpis["pendientes"].configure(
+            text=logic.formatear_numero(datos["pagos_pendientes"], 0))
+        self.kpis["clientes"].configure(
+            text=logic.formatear_numero(datos["clientes_con_deuda"], 0))
+
+        filas_tramos = [(t["etiqueta"], [t["etiqueta"],
+                                         logic.formatear_numero(t["pagos"], 0),
+                                         fmt_dinero(t["monto"]),
+                                         f"{t['porcentaje']:.1f}%"])
+                        for t in datos["tramos"]]
+        self.tabla_tramos.cargar(filas_tramos)
+
+        filas = []
+        for r in logic.listar_cobranza(solo_vencidos=solo_vencidos):
+            estado_visible = ESTADOS_TEXTO.get(logic.estado_real(r),
+                                               logic.estado_real(r).capitalize())
+            filas.append((r["id"], [r["nombre"], r["telefono"] or "—",
+                                    logic.formatear_fecha(r["fecha"]),
+                                    str(r["dias"]), fmt_dinero(r["monto"]),
+                                    r["concepto"], estado_visible]))
+        self.tabla.cargar(filas)
+        if datos["pagos_vencidos"]:
+            self.lbl_contador.configure(
+                text=f"{len(filas)} cuenta(s) por cobrar · "
+                     f"{datos['pagos_vencidos']} vencida(s)")
+        else:
+            self.lbl_contador.configure(text=f"{len(filas)} cuenta(s) por cobrar")
+        self.app.actualizar_todo()
+
+    def exportar_csv(self):
+        try:
+            ruta = logic.exportar_cobranza_csv()
+        except OSError as e:
+            messagebox.showerror("Error de exportación", str(e),
+                                 parent=self.winfo_toplevel())
+            return
+        messagebox.showinfo("Éxito", f"Cobranza exportada a:\n{ruta}",
+                            parent=self.winfo_toplevel())
+
+
 # ------------------------------------------------------------------ SIDEBAR
 class Sidebar(ctk.CTkFrame):
     """Barra lateral fija: logotipo, perfil del usuario, estado y navegación."""
@@ -3350,6 +3491,7 @@ class Sidebar(ctk.CTkFrame):
             ("clientes", "Clientes"),
             ("pagos", "Pagos"),
             ("historial", "Historial de pagos"),
+            ("cobranza", "Cobranza"),
             ("inventario", "Inventario"),
             ("pos", "Punto de Venta"),
             ("ventas", "Ventas"),
@@ -3528,6 +3670,7 @@ class App(ctk.CTk):
         self.paginas["clientes"] = PaginaClientes(self.contenido, self)
         self.paginas["pagos"] = PaginaPagos(self.contenido, self)
         self.paginas["historial"] = PaginaHistorial(self.contenido, self)
+        self.paginas["cobranza"] = PaginaCobranza(self.contenido, self)
         self.paginas["inventario"] = PaginaInventario(self.contenido, self)
         self.paginas["pos"] = PaginaPOS(self.contenido, self)
         self.paginas["ventas"] = PaginaVentas(self.contenido, self)
@@ -3550,6 +3693,8 @@ class App(ctk.CTk):
             self.paginas["pagos"].refrescar()
         elif destino == "historial":
             self.paginas["historial"].refrescar()
+        elif destino == "cobranza":
+            self.paginas["cobranza"].refrescar()
         elif destino == "inventario":
             self.paginas["inventario"].refrescar()
         elif destino == "pos":
