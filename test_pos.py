@@ -7,7 +7,7 @@ y movimiento 'entrada', exclusión de ventas anuladas del ingresos y
 no-regresión de clientes/pagos/inventario.
 """
 import tempfile, os, sys, pathlib
-sys.path.insert(0, r"c:\Users\PC\Desktop\CONTROL DE CLIENTES Y PAGOS")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import database, logic
 
 tmp = os.path.join(tempfile.gettempdir(), "pos_test_01.db")
@@ -53,6 +53,7 @@ assert v1["subtotal"] == 50.0, v1["subtotal"]
 assert v1["total"] == 50.0, v1["total"]
 assert v1["monto_recibido"] == 100.0
 assert v1["cambio"] == 50.0, v1["cambio"]
+assert round(database.resumen_caja()["total"], 2) == 550.0
 assert database.obtener_producto(p1["id"])["cantidad"] == 8  # 10 - 2
 assert v1["factura"].endswith("-0001"), v1["factura"]
 movs = database.listar_movimientos(producto_id=p1["id"])
@@ -111,6 +112,7 @@ r_antes = r_mes()
 assert r_antes["n_ventas"] == 3 and r_antes["ingresos"] == 50.0 + 40.0 + 81.0
 v1b = logic.anular_venta(v1["id"], motivo="Producto defectuoso")
 assert v1b["anulada"] == 1
+assert round(database.resumen_caja()["total"], 2) == 621.0
 assert v1b["motivo_anulacion"] == "Producto defectuoso"
 assert database.obtener_producto(p1["id"])["cantidad"] == 8  # 6 + 2
 movs = database.listar_movimientos(producto_id=p1["id"])
@@ -122,8 +124,7 @@ assert r_despues["ingresos"] == 40.0 + 81.0
 # Anular dos veces falla
 try:
     logic.anular_venta(v1["id"], "otra vez")
-    print("FALLO: doble anulación no bloqueada")
-    sys.exit(1)
+    raise AssertionError("doble anulación no bloqueada")
 except logic.ValidationError:
     pass
 print("anulación OK:", v1["factura"], "stock devuelto y movimientos registrados")

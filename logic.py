@@ -655,8 +655,7 @@ def obtener_identidad():
     }
 
 
-def guardar_identidad(empresa, usuario):
-    """Valida y guarda los datos mostrados en la barra lateral."""
+def _validar_identidad(empresa, usuario):
     empresa = empresa.strip()
     usuario = usuario.strip()
     if not empresa:
@@ -667,8 +666,27 @@ def guardar_identidad(empresa, usuario):
         raise ValidationError("El nombre del usuario no puede estar vacío.")
     if len(usuario) > 40:
         raise ValidationError("El usuario no puede superar los 40 caracteres.")
-    database.config_guardar("empresa", empresa)
-    database.config_guardar("usuario", usuario)
+    return empresa, usuario
+
+
+def guardar_identidad(empresa, usuario):
+    """Valida y guarda los datos mostrados en la barra lateral."""
+    empresa, usuario = _validar_identidad(empresa, usuario)
+    database.config_guardar_varias({"empresa": empresa, "usuario": usuario})
+
+
+def guardar_ajustes(empresa, usuario, impuesto_pct, locale):
+    empresa, usuario = _validar_identidad(empresa, usuario)
+    if locale not in REGIONES:
+        raise ValidationError("La región seleccionada no es válida.")
+    if not math.isfinite(impuesto_pct) or not (0 <= impuesto_pct <= 100):
+        raise ValidationError("El impuesto debe estar entre 0% y 100%.")
+    database.config_guardar_varias({
+        "empresa": empresa,
+        "usuario": usuario,
+        "impuesto_pct": str(round(impuesto_pct, 2)),
+        "region": locale,
+    })
 
 
 # ------------------------------------------------------------ INVENTARIO

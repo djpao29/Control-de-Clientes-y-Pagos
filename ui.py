@@ -83,6 +83,17 @@ def _mezclar(c1, c2, factor):
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def _categorias_menu(categorias):
+    """Mantiene las categorías de la base y aplica el orden de la interfaz."""
+    categorias = list(categorias or [])
+    for categoria in ("punto de venta", "General"):
+        if categoria not in categorias:
+            categorias.append(categoria)
+    prioridad = {"punto de venta": 0, "General": 1}
+    return sorted(categorias, key=lambda categoria: (
+        prioridad.get(categoria, 2), categoria.casefold()))
+
+
 def animar_fondo(widget, desde, hasta, pasos=5, intervalo=26):
     """Transición suave de color de fondo (animación discreta)."""
     def paso(i):
@@ -1919,14 +1930,12 @@ class PaginaConfiguracion(ctk.CTkFrame):
         if not self._confirmar_region(region_nueva):
             return
         try:
-            logic.guardar_identidad(self.entry_empresa.get(),
-                                    self.entry_usuario.get())
-        except logic.ValidationError as e:
-            messagebox.showwarning("Datos inválidos", str(e),
-                                   parent=self.winfo_toplevel())
+            logic.guardar_ajustes(self.entry_empresa.get(),
+                                  self.entry_usuario.get(), pct, region_nueva)
+        except (logic.ValidationError, database.DatabaseError) as e:
+            messagebox.showerror("No se pudieron guardar los ajustes", str(e),
+                                 parent=self.winfo_toplevel())
             return
-        database.config_guardar("impuesto_pct", str(round(pct, 2)))
-        logic.guardar_region(region_nueva)
         self.app.refrescar_sidebar()
         self.app.actualizar_todo()
         messagebox.showinfo("Éxito", "Identidad y ajustes actualizados.",
@@ -1966,6 +1975,7 @@ class FormularioProducto(VentanaModal):
         self.geometry(f"470x800+{master.winfo_rootx() + 60}"
                       f"+{master.winfo_rooty() + 40}")
         self._guardar = guardar
+        categorias = _categorias_menu(categorias)
         self.campos = {}
 
         # Categoría: combo con las existentes (texto libre admitido)

@@ -1,5 +1,5 @@
 import sys, os, tempfile, pathlib
-sys.path.insert(0, r"c:\Users\PC\Desktop\CONTROL DE CLIENTES Y PAGOS")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import database
 import logic
 import ui
@@ -76,6 +76,10 @@ ventana_principal = app.winfo_toplevel()
 ventana_principal.update()
 
 # Formulario de producto: alto suficiente y guardar funcional
+assert ui._categorias_menu(["punto de pago", "General", "Ferretería"]) == [
+    "punto de venta", "General", "Ferretería", "punto de pago"]
+assert ui._categorias_menu(["Zinc", "Aluminio", "Ferretería"]) == [
+    "punto de venta", "General", "Aluminio", "Ferretería", "Zinc"]
 form = ui.FormularioProducto(ventana_principal, "Nuevo producto",
                              ["General"], guardar=lambda d: True)
 ventana_principal.update()

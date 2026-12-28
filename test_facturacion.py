@@ -7,7 +7,7 @@ sincronizada (caja + cuentas por cobrar), pagos de clientes en caja, filtros
 de ventas por fecha/producto/método y comprobante con impuesto y pendiente.
 """
 import tempfile, os, sys, pathlib, datetime
-sys.path.insert(0, r"c:\Users\PC\Desktop\CONTROL DE CLIENTES Y PAGOS")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import database, logic
 
 tmp = os.path.join(tempfile.gettempdir(), "facturacion_test_01.db")
@@ -52,8 +52,8 @@ v1 = logic.confirmar_venta(None, "Cliente ocasional", "efectivo", 0, items, "60"
 assert v1["impuesto"] == 9.0 and v1["total"] == 59.0
 assert v1["monto_recibido"] == 60.0 and v1["cambio"] == 1.0
 caja = database.resumen_caja()
-assert caja["total"] == 60.0 and caja["movimientos"] == 1
-assert caja["por_metodo"]["efectivo"] == 60.0
+assert caja["total"] == 59.0 and caja["movimientos"] == 1
+assert caja["por_metodo"]["efectivo"] == 59.0
 print("venta con impuesto y caja OK:", v1["factura"])
 
 # 4. Venta a crédito (pago parcial) genera cuenta por cobrar
@@ -66,7 +66,7 @@ assert len(pends) == 1
 assert pends[0]["monto"] == 44.4
 assert "pago parcial" in pends[0]["concepto"] and v2["factura"] in pends[0]["concepto"]
 caja2 = database.resumen_caja()
-assert caja2["total"] == 110.0 and caja2["movimientos"] == 2  # solo lo recibido
+assert caja2["total"] == 109.0 and caja2["movimientos"] == 2  # solo lo recibido
 print("crédito OK:", v2["factura"], "pendiente", pends[0]["monto"])
 
 # 5. Pago parcial con cliente ocasional se bloquea (rollback total)
@@ -107,13 +107,13 @@ print("anulación sincronizada OK")
 database.crear_pago(cli["id"], 100.0, datetime.date.today().isoformat(),
                     "Pago de cuenta", "pagado")
 caja4 = database.resumen_caja()
-assert caja4["total"] == 210.0 and caja4["movimientos"] == 3
+assert caja4["total"] == 209.0 and caja4["movimientos"] == 3
 pag_v2 = database.listar_pagos(id_cliente=cli["id"], estado="pendiente")[0]
 database.actualizar_pago(pag_v2["id"], pag_v2["monto"], pag_v2["fecha"],
                          pag_v2["concepto"], "pagado")
 caja5 = database.resumen_caja()
-assert abs(caja5["total"] - 254.4) < 0.005 and caja5["movimientos"] == 4
-assert abs(caja5["por_metodo"]["efectivo"] - 254.4) < 0.005
+assert abs(caja5["total"] - 253.4) < 0.005 and caja5["movimientos"] == 4
+assert abs(caja5["por_metodo"]["efectivo"] - 253.4) < 0.005
 print("pagos en caja OK")
 
 # 9. Reportes: filtros por método, producto, fecha y búsqueda por producto

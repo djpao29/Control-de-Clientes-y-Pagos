@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS clientes (
     nombre        TEXT NOT NULL UNIQUE COLLATE NOCASE,
     telefono      TEXT UNIQUE,
     direccion     TEXT NOT NULL,
-    fecha_registro TEXT NOT NULL DEFAULT (date('now'))
+    fecha_registro TEXT NOT NULL DEFAULT (date('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS pagos (
@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS productos (
     precio_venta   REAL NOT NULL CHECK (precio_venta > 0),
     cantidad       INTEGER NOT NULL DEFAULT 0 CHECK (cantidad >= 0),
     stock_minimo   INTEGER NOT NULL DEFAULT 0 CHECK (stock_minimo >= 0),
-    fecha_registro TEXT NOT NULL DEFAULT (date('now'))
+    fecha_registro TEXT NOT NULL DEFAULT (date('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS movimientos_inventario (
@@ -204,7 +204,7 @@ def _migrar_clientes(conn):
             nombre        TEXT NOT NULL UNIQUE COLLATE NOCASE,
             telefono      TEXT UNIQUE,
             direccion     TEXT NOT NULL,
-            fecha_registro TEXT NOT NULL DEFAULT (date('now'))
+            fecha_registro TEXT NOT NULL DEFAULT (date('now', 'localtime'))
         );
         INSERT INTO clientes_new (id, nombre, telefono, direccion, fecha_registro)
             SELECT id, nombre, NULLIF(telefono, ''), direccion, fecha_registro FROM clientes;
@@ -235,7 +235,7 @@ def _migrar_ventas(conn):
 
 
 def _migrar_caja(conn):
-    """Añade la relación con pagos para mantener la caja sincronizada."""
+    """Mantiene la caja sincronizada y normaliza el importe neto de las ventas."""
     columnas = {fila["name"] for fila in conn.execute("PRAGMA table_info(caja)")}
     if "pago_id" not in columnas:
         conn.execute(
@@ -243,6 +243,12 @@ def _migrar_caja(conn):
             "REFERENCES pagos(id) ON DELETE SET NULL"
         )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_caja_pago ON caja(pago_id)")
+    conn.execute(
+        "UPDATE caja SET monto = ROUND((SELECT v.monto_recibido - v.cambio "
+        "FROM ventas v WHERE v.id = caja.venta_id), 2) "
+        "WHERE origen = 'venta' AND venta_id IS NOT NULL AND EXISTS "
+        "(SELECT 1 FROM ventas v WHERE v.id = caja.venta_id)"
+    )
 
 
 def _semillar_configuracion(conn):
@@ -266,20 +272,27 @@ def config_obtener(clave, defecto=""):
         conn.close()
 
 
-def config_guardar(clave, valor):
-    """Guarda (o crea) un valor en la tabla de configuración."""
+def config_guardar_varias(valores):
     conn = conectar()
     try:
-        conn.execute(
-            "INSERT INTO configuracion (clave, valor) VALUES (?, ?) "
-            "ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
-            (clave, valor),
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        for clave, valor in valores.items():
+            conn.execute(
+                "INSERT INTO configuracion (clave, valor) VALUES (?, ?) "
+                "ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
+                (clave, valor),
+            )
         conn.commit()
     except sqlite3.Error as e:
+        conn.rollback()
         raise DatabaseError(f"Error al guardar la configuración: {e}") from e
     finally:
         conn.close()
+
+
+def config_guardar(clave, valor):
+    """Guarda (o crea) un valor en la tabla de configuración."""
+    config_guardar_varias({clave: valor})
 
 
 # ---------------------------------------------------------------- CLIENTES
@@ -398,7 +411,7 @@ def listar_pagos(id_cliente=None, estado=None, desde=None, hasta=None):
             sql += " AND p.cliente_id = ?"
             params.append(id_cliente)
         if estado == "vencido":
-            sql += " AND p.estado = 'pendiente' AND p.fecha < date('now')"
+            sql += " AND p.estado = 'pendiente' AND p.fecha < date('now', 'localtime')"
         elif estado in ("pagado", "pendiente"):
             sql += " AND p.estado = ?"
             params.append(estado)
@@ -774,12 +787,26 @@ def actualizar_producto(id_producto, nombre, codigo, descripcion, categoria,
 
 
 def eliminar_producto(id_producto):
-    """Elimina el producto y sus movimientos (FK ON DELETE CASCADE)."""
+    """Elimina el producto y sus movimientos si no tiene ventas registradas."""
     conn = conectar()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        tiene_ventas = conn.execute(
+            "SELECT 1 FROM venta_detalles WHERE producto_id = ? LIMIT 1",
+            (id_producto,),
+        ).fetchone()
+        if tiene_ventas:
+            raise DatabaseError(
+                "No se puede eliminar el producto porque tiene ventas registradas; "
+                "se conserva su historial."
+            )
         conn.execute("DELETE FROM productos WHERE id = ?", (id_producto,))
         conn.commit()
+    except DatabaseError:
+        conn.rollback()
+        raise
     except sqlite3.Error as e:
+        conn.rollback()
         raise DatabaseError(f"Error al eliminar el producto: {e}") from e
     finally:
         conn.close()
@@ -909,11 +936,20 @@ def resumen_inventario():
 def _numero_factura(conn):
     """Siguiente número de factura correlativo por año: F-2026-0001."""
     ano = datetime.date.today().year
-    fila = conn.execute(
-        "SELECT COUNT(*) FROM ventas WHERE factura LIKE ?",
+    filas = conn.execute(
+        "SELECT factura FROM ventas WHERE factura LIKE ?",
         (f"F-{ano}-%",),
-    ).fetchone()
-    return f"F-{ano}-{fila[0] + 1:04d}"
+    ).fetchall()
+    ultimo = 0
+    prefijo = f"F-{ano}-"
+    for fila in filas:
+        factura = str(fila["factura"])
+        if factura.startswith(prefijo):
+            try:
+                ultimo = max(ultimo, int(factura[len(prefijo):]))
+            except ValueError:
+                continue
+    return f"{prefijo}{ultimo + 1:04d}"
 
 
 def listar_ventas(desde=None, hasta=None, query=None, solo_activas=False,
@@ -1024,7 +1060,7 @@ def crear_venta(cliente_id, cliente_nombre, metodo_pago,
     - items: lista de dicts con 'producto_id' y 'cantidad'.
     - Verifica el stock de cada producto ANTES de escribir cualquier cosa.
     - Descuenta existencias y registra el movimiento 'salida' por producto.
-    - Registra el cobro en la CAJA con su método de pago y monto recibido.
+    - Registra en la CAJA el monto neto recibido menos el cambio devuelto.
     - Si el pago es parcial y hay cliente registrado, crea la cuenta por
       cobrar (pago 'pendiente') por la diferencia, todo en la misma
       transacción.
@@ -1033,6 +1069,7 @@ def crear_venta(cliente_id, cliente_nombre, metodo_pago,
     """
     conn = conectar()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         # --- Validación de stock dentro de la misma transacción ---
         agregado = {}
         for item in items:
@@ -1091,8 +1128,8 @@ def crear_venta(cliente_id, cliente_nombre, metodo_pago,
             conn.execute(
                 "INSERT INTO caja (venta_id, fecha, hora, metodo_pago, monto, "
                 "origen, detalle) VALUES (?, ?, ?, ?, ?, 'venta', ?)",
-                (id_venta, hoy, ahora, metodo_pago, monto_recibido,
-                 f"Venta {factura}"),
+                (id_venta, hoy, ahora, metodo_pago,
+                 round(monto_recibido - cambio, 2), f"Venta {factura}"),
             )
         # --- Venta a crédito: cuenta por cobrar por la diferencia ---
         pendiente = round(total - monto_recibido, 2)
@@ -1126,6 +1163,7 @@ def anular_venta(id_venta, motivo=""):
     """
     conn = conectar()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         venta = conn.execute(
             "SELECT factura, anulada FROM ventas WHERE id = ?",
             (id_venta,),
@@ -1162,18 +1200,12 @@ def anular_venta(id_venta, motivo=""):
         # --- Sincronización con cuentas por cobrar (solo si sigue pendiente) ---
         concepto = _concepto_credito(venta["factura"])
         pago_ids = conn.execute(
-            "SELECT id FROM pagos WHERE concepto = ?", (concepto,)
+            "SELECT id FROM pagos WHERE concepto = ? AND estado = 'pendiente'",
+            (concepto,),
         ).fetchall()
         for pago in pago_ids:
             conn.execute("DELETE FROM caja WHERE pago_id = ?", (pago["id"],))
-        conn.execute(
-            "DELETE FROM caja WHERE origen = 'pago' AND detalle = ?",
-            (concepto,),
-        )
-        conn.execute(
-            "DELETE FROM pagos WHERE concepto = ?",
-            (concepto,),
-        )
+            conn.execute("DELETE FROM pagos WHERE id = ?", (pago["id"],))
         conn.execute(
             "UPDATE ventas SET anulada = 1, motivo_anulacion = ? WHERE id = ?",
             (motivo.strip(), id_venta),
@@ -1365,13 +1397,13 @@ def listar_cobranza(solo_vencidos=False):
         sql = (
             "SELECT p.id, p.cliente_id, c.nombre, c.telefono, p.monto, "
             "p.fecha, p.concepto, p.estado, "
-            "CAST(julianday(date('now')) - julianday(p.fecha) AS INTEGER) "
+            "CAST(julianday(date('now', 'localtime')) - julianday(p.fecha) AS INTEGER) "
             "AS dias "
             "FROM pagos p JOIN clientes c ON c.id = p.cliente_id "
             "WHERE p.estado = 'pendiente'"
         )
         if solo_vencidos:
-            sql += " AND p.fecha < date('now')"
+            sql += " AND p.fecha < date('now', 'localtime')"
         sql += " ORDER BY p.fecha ASC, p.id ASC"
         return conn.execute(sql).fetchall()
     finally:
@@ -1387,29 +1419,29 @@ def resumen_cobranza():
         fila = conn.execute(
             "SELECT COUNT(*) AS n_pagos, "
             "COALESCE(SUM(monto), 0) AS total, "
-            "COALESCE(SUM(CASE WHEN fecha < date('now') THEN monto "
+            "COALESCE(SUM(CASE WHEN fecha < date('now', 'localtime') THEN monto "
             "ELSE 0 END), 0) AS monto_vencido, "
-            "COUNT(CASE WHEN fecha < date('now') THEN 1 END) AS n_vencidos, "
+            "COUNT(CASE WHEN fecha < date('now', 'localtime') THEN 1 END) AS n_vencidos, "
             "COUNT(DISTINCT cliente_id) AS clientes_con_deuda, "
-            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "COALESCE(SUM(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
             "<= 30 THEN monto ELSE 0 END), 0) AS monto_0_30, "
-            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "COUNT(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
             "<= 30 THEN 1 END) AS n_0_30, "
-            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
-            "> 30 AND julianday(date('now')) - julianday(fecha) <= 60 "
+            "COALESCE(SUM(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
+            "> 30 AND julianday(date('now', 'localtime')) - julianday(fecha) <= 60 "
             "THEN monto ELSE 0 END), 0) AS monto_31_60, "
-            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
-            "> 30 AND julianday(date('now')) - julianday(fecha) <= 60 "
+            "COUNT(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
+            "> 30 AND julianday(date('now', 'localtime')) - julianday(fecha) <= 60 "
             "THEN 1 END) AS n_31_60, "
-            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
-            "> 60 AND julianday(date('now')) - julianday(fecha) <= 90 "
+            "COALESCE(SUM(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
+            "> 60 AND julianday(date('now', 'localtime')) - julianday(fecha) <= 90 "
             "THEN monto ELSE 0 END), 0) AS monto_61_90, "
-            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
-            "> 60 AND julianday(date('now')) - julianday(fecha) <= 90 "
+            "COUNT(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
+            "> 60 AND julianday(date('now', 'localtime')) - julianday(fecha) <= 90 "
             "THEN 1 END) AS n_61_90, "
-            "COALESCE(SUM(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "COALESCE(SUM(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
             "> 90 THEN monto ELSE 0 END), 0) AS monto_90_mas, "
-            "COUNT(CASE WHEN julianday(date('now')) - julianday(fecha) "
+            "COUNT(CASE WHEN julianday(date('now', 'localtime')) - julianday(fecha) "
             "> 90 THEN 1 END) AS n_90_mas "
             "FROM pagos WHERE estado = 'pendiente'"
         ).fetchone()

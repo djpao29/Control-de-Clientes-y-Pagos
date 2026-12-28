@@ -14,7 +14,7 @@ import shutil
 import sys
 import tempfile
 
-sys.path.insert(0, r'c:\Users\PC\Desktop\CONTROL DE CLIENTES Y PAGOS')
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import database
 import logic
 
@@ -134,8 +134,8 @@ assert v1['factura'].startswith('F-') and v1['factura'].endswith('0001')
 assert database.obtener_producto(p1['id'])['cantidad'] == 117
 assert database.obtener_producto(p2['id'])['cantidad'] == 0
 assert database.resumen_inventario()['n_agotados'] == 1
-assert database.resumen_caja()['total'] == 405.0
-assert database.resumen_caja()['por_metodo']['efectivo'] == 405.0  # 300 pago + 105 venta
+assert round(database.resumen_caja()['total'], 2) == 399.83
+assert round(database.resumen_caja()['por_metodo']['efectivo'], 2) == 399.83  # 300 pago + 99.83 venta
 antes = dict(database.obtener_producto(p1['id']))
 try:
     logic.confirmar_venta(None, 'Cliente ocasional', 'efectivo', 0,
@@ -156,7 +156,7 @@ cxc = database.pendientes_listado()
 assert len(cxc) == 1
 assert cxc[0]['concepto'] == 'Venta ' + v2['factura'] + ' (pago parcial)'
 assert round(cxc[0]['monto'], 2) == 22.48
-assert database.resumen_caja()['total'] == 425.0
+assert round(database.resumen_caja()['total'], 2) == 419.83
 try:
     logic.confirmar_venta(None, 'Cliente ocasional', 'efectivo', 0, items2, '1')
     raise AssertionError('parcial sin cliente no bloqueado')
@@ -176,7 +176,7 @@ logic.anular_venta(v2['id'], motivo='cliente devolvió')
 assert database.obtener_venta(v2['id'])['anulada'] == 1
 assert database.obtener_producto(p1['id'])['cantidad'] == 117
 assert len(database.pendientes_listado()) == 0
-assert database.resumen_caja()['total'] == 499.4  # 300+105+94.4-20
+assert round(database.resumen_caja()['total'], 2) == 494.23  # 300+99.83+94.4
 assert len(database.listar_movimientos(producto_id=p1['id'],
                                        tipo='entrada')) == 2
 try:
@@ -217,11 +217,11 @@ assert 'INFORME DE CLIENTES Y PAGOS' in pathlib.Path(ruta_txt).read_text(encodin
 print('informes y exportaciones OK')
 
 print('== 10. Configuración e identidad ==')
-logic.guardar_identidad('Ferretería del Norte', 'Ana')
-assert logic.obtener_identidad()['empresa'] == 'Ferretería del Norte'
+logic.guardar_ajustes('Ferretería del Norte', 'Ana', 18.0, 'es_ES')
+assert logic.obtener_identidad() == {
+    'empresa': 'Ferretería del Norte', 'usuario': 'Ana'}
 assert logic.obtener_impuesto_pct() == 18.0
 importe_original = database.listar_pagos()[0]['monto']
-logic.guardar_region('es_ES')
 assert database.config_obtener('region') == 'es_ES'
 assert '€' in logic.formatear_dinero(1234.5)
 assert logic.parsear_numero('1.234,50') == 1234.5
@@ -326,8 +326,42 @@ assert conn.execute('SELECT COUNT(*) FROM movimientos_inventario m LEFT JOIN '
                     'WHERE p.id IS NULL').fetchone()[0] == 0
 assert conn.execute('SELECT factura FROM ventas GROUP BY factura '
                     'HAVING COUNT(*) > 1').fetchall() == []
-assert round(database.resumen_caja()['total'], 2) == 520.64
+assert round(database.resumen_caja()['total'], 2) == 515.47
 conn.close()
 print('integridad OK')
+
+try:
+    database.eliminar_producto(p1['id'])
+    raise AssertionError('producto con ventas se eliminó')
+except database.DatabaseError:
+    pass
+assert database.obtener_producto(p1['id']) is not None
+
+conn = database.conectar()
+conn.execute("UPDATE caja SET monto = 105 WHERE venta_id = ?", (v1['id'],))
+conn.commit()
+conn.close()
+database.inicializar_bd()
+conn = database.conectar()
+monto_v1 = conn.execute(
+    "SELECT monto FROM caja WHERE venta_id = ?", (v1['id'],)
+).fetchone()['monto']
+conn.close()
+assert round(monto_v1, 2) == 99.83
+
+items_reg = [{
+    'producto': database.obtener_producto(p1['id']), 'cantidad': 1}]
+v_reg = logic.confirmar_venta(
+    cli_juan['id'], database.obtener_cliente(cli_juan['id'])['nombre'],
+    'efectivo', 0, items_reg, '0')
+concepto_reg = f"Venta {v_reg['factura']} (pago parcial)"
+logic.registrar_pago(
+    cli_juan['id'], 7, logic.fecha_hoy(), concepto_reg, estado='pagado')
+logic.anular_venta(v_reg['id'], motivo='regresion')
+pagos_reg = database.listar_pagos(id_cliente=cli_juan['id'])
+assert any(p['concepto'] == concepto_reg and p['estado'] == 'pagado'
+           for p in pagos_reg)
+assert not any(p['concepto'] == concepto_reg and p['estado'] == 'pendiente'
+               for p in pagos_reg)
 
 print('AUDITORIA-OK')

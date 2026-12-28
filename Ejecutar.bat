@@ -20,18 +20,19 @@ if not exist "main.py" (
 :: Localizar Python: primero python, si no el lanzador py de Windows
 set "PY="
 where python >nul 2>nul
-if %errorlevel%==0 set "PY=python"
-if not defined PY (
+if errorlevel 1 (
     where py >nul 2>nul
-    if %errorlevel%==0 set "PY=py"
-)
-if not defined PY (
-    echo ERROR: Python no esta instalado o no esta en el PATH. >> "%LOG%"
-    echo Python no esta instalado o no esta en el PATH.
-    echo Descargalo desde https://www.python.org/downloads/
-    echo e instala marcando la casilla Add Python to PATH.
-    pause
-    exit /b 1
+    if errorlevel 1 (
+        echo ERROR: Python no esta instalado o no esta en el PATH. >> "%LOG%"
+        echo Python no esta instalado o no esta en el PATH.
+        echo Descargalo desde https://www.python.org/downloads/
+        echo e instala marcando la casilla Add Python to PATH.
+        pause
+        exit /b 1
+    )
+    set "PY=py"
+) else (
+    set "PY=python"
 )
 echo Python seleccionado: %PY% >> "%LOG%"
 %PY% --version >> "%LOG%" 2>&1
@@ -75,12 +76,16 @@ if errorlevel 1 (
 :: Ejecutar la aplicacion
 echo Iniciando la aplicacion...
 %PY% main.py
-echo La aplicacion termino con codigo de error: %errorlevel% >> "%LOG%"
-if %errorlevel% neq 0 (
+if errorlevel 1 (
+    echo La aplicacion termino con un codigo de error >> "%LOG%"
     echo.
     echo La aplicacion termino con un error.
     echo Revisa el archivo ejecutar_log.txt de esta carpeta.
+    pause
+    exit /b 1
 )
+echo La aplicacion termino correctamente >> "%LOG%"
 
 :: Nunca cerrar la ventana de golpe: pausar al final
 pause
+exit /b 0
